@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+build/
+*.spec
+dist/
+*.exe
+release.json
+*.source.txt
+*.update.lock
+.mdxlsx-update-*/
