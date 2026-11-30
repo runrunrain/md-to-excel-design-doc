@@ -1,5 +1,4 @@
 """Convert one standard design manuscript using the bundled layout engine."""
-import os
 from pathlib import Path
 import re
 import sys
@@ -58,18 +57,9 @@ def convert(source, directory):
     apply_plan(spec, {"blocks": blocks})
     directory.mkdir(parents=True, exist_ok=True)
     name = source.stem.removesuffix("-待转化") or source.stem
+    final = directory / f"{name}.xlsx"
     with tempfile.TemporaryDirectory(prefix=".mdxlsx-", dir=directory) as tmp:
         draft = Path(tmp) / "draft.xlsx"
         render(spec, str(draft))
-        for n in range(1, 10000):
-            filename = f"{name}.xlsx" if n == 1 else f"{name} ({n}).xlsx"
-            final = directory / filename
-            try:
-                if os.name == "nt":
-                    draft.rename(final)  # Windows rejects existing destinations atomically.
-                else:
-                    os.link(draft, final)
-                return final, warnings
-            except FileExistsError:
-                continue
-        raise FileExistsError("同名版本过多，请更换输出目录")
+        draft.replace(final)
+    return final, warnings

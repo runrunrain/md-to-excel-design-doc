@@ -278,7 +278,7 @@ def main():
         from commands import run_worker
         return run_worker(sys.argv[2:])
     parser=argparse.ArgumentParser()
-    parser.add_argument("files",nargs="*")
+    parser.add_argument("files",nargs="*",type=Path)
     parser.add_argument("--output",type=Path)
     args=parser.parse_args()
     if args.output:

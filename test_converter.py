@@ -1,5 +1,6 @@
-import hashlib
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from unittest import TestCase, main
 from zipfile import ZipFile
@@ -10,6 +11,20 @@ from converter import convert, manuscript
 
 
 class ManuscriptTest(TestCase):
+    def test_desktop_batch_overwrites_existing_workbook(self):
+        with TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            source = root / "sample.md"
+            source.write_text("# Sample\n\n## Rules\n\nUpdated content\n", encoding="utf-8")
+            output = root / "sample.xlsx"
+            output.write_bytes(b"old output")
+            app = Path(__file__).with_name("app.py")
+            subprocess.run([sys.executable, str(app), "--output", str(root), str(source)], check=True)
+            workbook = load_workbook(output)
+            self.assertIn("Updated content", [cell.value for row in workbook.active for cell in row])
+            workbook.close()
+            self.assertEqual(set(root.iterdir()), {source, output})
+
     def test_images_and_editable_fields_survive_repeat_export(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -23,21 +38,26 @@ class ManuscriptTest(TestCase):
                 "# 【审核说明】\n\n依据见[字段](#字段)。\n", encoding="utf-8-sig")
             out = root / "工作簿"
             first, _ = convert(path, out)
-            digest = hashlib.sha256(first.read_bytes()).digest()
+            edited = path.read_text(encoding="utf-8-sig").replace("=1+1", "=2+2")
+            path.write_text(edited, encoding="utf-8-sig")
             second, _ = convert(path, out)
-            self.assertNotEqual(first, second)
-            self.assertEqual(digest, hashlib.sha256(first.read_bytes()).digest())
-            sheet = load_workbook(first).active
-            values = {c.value: c for row in sheet for c in row if c.value is not None}
-            self.assertEqual(values["=1+1"].data_type, "s")
+            self.assertEqual(first, out.resolve() / "示例.xlsx")
+            self.assertEqual(first, second)
+            workbook = load_workbook(second)
+            values = {c.value: c for row in workbook.active for c in row if c.value is not None}
+            workbook.close()
+            self.assertEqual(values["=2+2"].data_type, "s")
+            self.assertNotIn("=1+1", values)
             self.assertNotIn("审核说明", values)
             self.assertFalse(any("矢量原图" in str(value) for value in values))
             with ZipFile(first) as workbook:
                 self.assertEqual(workbook.read("xl/media/image1.png"), image.read_bytes())
+            saved = second.read_bytes()
             image.unlink()
             with self.assertRaisesRegex(ValueError, "图片不存在"):
                 convert(path, out)
-            self.assertEqual({p.resolve() for p in out.iterdir()}, {first, second})
+            self.assertEqual(second.read_bytes(), saved)
+            self.assertEqual(list(out.resolve().iterdir()), [second])
 
     def test_top_level_review_in_legacy_manuscript(self):
         spec, _ = manuscript("# 旧稿\n## 数据\n正文\n# 【审核说明】\n## 来源\n仅限审核")
