@@ -51,7 +51,35 @@ def has_explicit_sheets(lines):
     return False
 
 
-def split_row(line):
+BOLD_SPAN_RE = re.compile(r"\*\*(.+?)\*\*")
+ALL_BOLD_LINE_RE = re.compile(r"^\*\*(?:(?!\*\*).)+\*\*[:：]?$")
+
+
+def clean_cell_with_spans(c):
+    c = c.strip()
+    c = re.sub(r"<br\s*/?>", "\n", c, flags=re.I)
+    c = re.sub(r"(?<!`)`([^`]+)`(?!`)", r"\1", c)
+    clean_lines, line_spans = [], []
+    has_any = False
+    for line in c.split("\n"):
+        pos = 0
+        out = []
+        spans = []
+        for m in BOLD_SPAN_RE.finditer(line):
+            out.append(line[pos:m.start()])
+            start = sum(len(x) for x in out)
+            inner = m.group(1)
+            out.append(inner)
+            spans.append([start, start + len(inner)])
+            pos = m.end()
+            has_any = True
+        out.append(line[pos:])
+        clean_lines.append("".join(out))
+        line_spans.append(spans)
+    return "\n".join(clean_lines), (line_spans if has_any else None)
+
+
+def split_row_with_spans(line):
     s = line.strip()
     if s.startswith("|"):
         s = s[1:]
@@ -67,15 +95,20 @@ def split_row(line):
             buf += s[i]
         i += 1
     cells.append(buf)
-    return [clean_cell(c) for c in cells]
+    cleaned, spans = [], []
+    for raw in cells:
+        txt, sp = clean_cell_with_spans(raw)
+        cleaned.append(txt)
+        spans.append(sp)
+    return cleaned, spans
+
+
+def split_row(line):
+    return split_row_with_spans(line)[0]
 
 
 def clean_cell(c):
-    c = c.strip()
-    c = re.sub(r"<br\s*/?>", "\n", c, flags=re.I)
-    c = re.sub(r"\*\*(.+?)\*\*", r"\1", c)  # 去粗体标记，Excel 内不保留 md 语法
-    c = re.sub(r"(?<!`)`([^`]+)`(?!`)", r"\1", c)
-    return c
+    return clean_cell_with_spans(c)[0]
 
 
 def paragraph_text(lines):
@@ -173,8 +206,23 @@ def parse(text):
             expect_purpose = False
         else:
             flush_title()
-            append_block({"type": "note", "text": clean_cell(txt),
-                                    "emphasis": bool(re.fullmatch(r"\*\*.+\*\*", txt))})
+            norm = re.sub(r"<br\s*/?>", "\n", txt.strip(), flags=re.I)
+            raw_lines = [ln.strip() for ln in norm.split("\n")]
+            clean_txt, spans = clean_cell_with_spans(txt)
+            if len(raw_lines) == 1:
+                is_emp = bool(ALL_BOLD_LINE_RE.fullmatch(raw_lines[0]))
+                block = {"type": "note", "text": clean_txt, "emphasis": is_emp}
+                if spans and not is_emp:
+                    block["bold_spans"] = spans
+            else:
+                all_bold = all(bool(ALL_BOLD_LINE_RE.fullmatch(ln)) for ln in raw_lines if ln)
+                lead_in = (not all_bold) and bool(ALL_BOLD_LINE_RE.fullmatch(raw_lines[0]))
+                block = {"type": "note", "text": clean_txt, "emphasis": all_bold}
+                if lead_in:
+                    block["lead_in"] = True
+                if spans and not all_bold:
+                    block["bold_spans"] = spans
+            append_block(block)
 
     def flush_title():
         nonlocal pending_title
@@ -345,9 +393,12 @@ def parse(text):
                 cols[0]["role"] = "key"
                 pending_meta.setdefault("_matrix_hint", True)
             rows = []
+            raw_row_spans = []
             i += 2
             while i < len(lines) and lines[i].strip().startswith("|"):
-                rows.append(split_row(lines[i]))
+                r_cells, r_spans = split_row_with_spans(lines[i])
+                rows.append(r_cells)
+                raw_row_spans.append(r_spans)
                 i += 1
             fit_plain_columns(headers, cols, rows)
             roles = [c["role"] for c in cols]
@@ -366,7 +417,14 @@ def parse(text):
                         prev[ci] = row[ci]
                         for cj in gcols[k + 1:]:  # 父级换了，子级不再沿用
                             prev[cj] = None
+            cell_bold_spans = {}
+            for ri, r_spans in enumerate(raw_row_spans):
+                for ci, sp in enumerate(r_spans):
+                    if sp:
+                        cell_bold_spans[f"{ri},{ci}"] = sp
             block = {"type": "table", "columns": cols, "rows": rows}
+            if cell_bold_spans:
+                block["cell_bold_spans"] = cell_bold_spans
             if inherited:
                 block["_inherited"] = inherited
             if pending_title:
@@ -392,7 +450,11 @@ def parse(text):
             warnings.append(f"第{i + 1}行：列表项已按原标记和次序作为说明行保留")
             if sheet is not None and not skipping:
                 flush_title(); expect_purpose = False
-                append_block({"type": "note", "text": clean_cell(st)})
+                clean_txt, spans = clean_cell_with_spans(st)
+                block = {"type": "note", "text": clean_txt, "list_item": True}
+                if spans:
+                    block["bold_spans"] = spans
+                append_block(block)
             elif sheet is None:
                 spec["summary"] = "\n".join(x for x in (spec.get("summary", ""), clean_cell(st)) if x)
         else:

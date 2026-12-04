@@ -12,6 +12,7 @@ THEME = {
     "font": "Microsoft YaHei", "size": 10.5,
     "text": "252A30", "section": "252A30", "section_text": "FFFFFF",
     "title": "304259", "title_text": "FFFFFF", "header": "E5EDF5", "border": "D9DDDF",
+    "record_border": "000000",
     "matrix_border": "8C959F", "matrix_stub": "F4F7FA",
     "pending": "FFF2A6", "link": "0563C1",
 }
@@ -19,6 +20,36 @@ DEFAULT_COLUMN_WIDTH = 8.43
 BODY_START = 3
 BODY_PIXEL_BUDGET = 1100
 CELL_PADDING_PX = 10
+INDENT_STEP_PX = 14
+
+
+def _build_rich_text(text, spans, font):
+    from openpyxl.cell.rich_text import CellRichText, TextBlock
+    from openpyxl.cell.text import InlineFont
+
+    if not text or not spans:
+        return text
+    color_rgb = (
+        font.color.rgb
+        if (font.color and getattr(font.color, 'type', None) == 'rgb' and font.color.rgb)
+        else THEME['text']
+    )
+    f_norm = InlineFont(rFont=font.name or THEME['font'], sz=font.sz or THEME['size'], b=False, color=color_rgb)
+    f_bold = InlineFont(rFont=font.name or THEME['font'], sz=font.sz or THEME['size'], b=True, color=color_rgb)
+    blocks = []
+    pos = 0
+    n = len(text)
+    for start, end in sorted(spans):
+        s = max(pos, min(n, start))
+        e = max(s, min(n, end))
+        if s > pos:
+            blocks.append(TextBlock(f_norm, text[pos:s]))
+        if e > s:
+            blocks.append(TextBlock(f_bold, text[s:e]))
+        pos = e
+    if pos < n:
+        blocks.append(TextBlock(f_norm, text[pos:]))
+    return CellRichText(blocks) if blocks else text
 
 
 @lru_cache(maxsize=16)
@@ -238,7 +269,9 @@ def sheet_widths(sheet, size=10.5):
     from openpyxl.utils import column_index_from_string
     default = sheet.get('default_column_width', DEFAULT_COLUMN_WIDTH)
     original = {column_index_from_string(k): float(v) for k, v in sheet.get('column_widths', {}).items()}
-    if table_widths_conflict(sheet,size) or any(b.get('column_spans') for b in sheet.get('blocks',[])):
+    if (sheet.get('layout') == 'concept-panels'
+            or table_widths_conflict(sheet, size)
+            or any(b.get('column_spans') for b in sheet.get('blocks', []))):
         return default, original
     physical_rows = []
     values = {}
@@ -356,7 +389,8 @@ def uniform_rows(wb, source, evidence, placements, row_limit):
         for col in range(cell.column, placement['end_col']+1):
             dim = source.column_dimensions.get(get_column_letter(col))
             width += column_pixels(dim.width if dim else source.sheet_format.defaultColWidth)
-        lines = text_lines(cell.value, width, cell.font.sz)
+        indent_px = placement.get('indent', 0) * INDENT_STEP_PX
+        lines = text_lines(cell.value, max(1, width - indent_px), cell.font.sz)
         prepared[address] = lines
         if placement.get('end_row', cell.row) == cell.row:
             row_counts[cell.row] = max(row_counts.get(cell.row, 1), len(lines))
@@ -389,7 +423,7 @@ def uniform_rows(wb, source, evidence, placements, row_limit):
                 if offset: border.top=Side()
                 if offset<count-1: border.bottom=Side()
                 target.border = border
-                target.alignment = Alignment(horizontal=cell.alignment.horizontal or 'left',vertical='center',wrap_text=False,shrink_to_fit=False)
+                target.alignment = Alignment(horizontal=cell.alignment.horizontal or 'left',vertical='center',wrap_text=False,shrink_to_fit=False,indent=cell.alignment.indent or 0)
             if cell.comment: ws.cell(start,cell.column).comment=copy(cell.comment)
             if cell.hyperlink:
                 target=ws.cell(start,cell.column);link=copy(cell.hyperlink);link.ref=target.coordinate;target._hyperlink=link
@@ -416,10 +450,25 @@ def uniform_rows(wb, source, evidence, placements, row_limit):
                         top=edge if rr == start else Side(),
                         bottom=edge if rr == phys_end else Side(),
                     )
+        bs = placement.get('bold_spans')
         for offset,(value,join) in enumerate(lines):
             cell=ws.cell(start+offset,old.column)
-            cell.value = old.value if len(lines)==1 and not isinstance(old.value,str) else value
-            if isinstance(cell.value,str):cell.data_type='s'
+            line_spans = bs[offset] if (bs and offset < len(bs) and bs[offset]) else None
+            if len(lines) == 1 and not isinstance(old.value, str):
+                cell.value = old.value
+            elif line_spans and not old.font.bold and isinstance(value, str) and not value.startswith('='):
+                stripped_len = len(value.rstrip(':：'))
+                if len(line_spans) == 1 and line_spans[0][0] == 0 and line_spans[0][1] >= stripped_len and stripped_len > 0:
+                    cell.value = value
+                    cell.data_type = 's'
+                    bold_font = copy(cell.font)
+                    bold_font.bold = True
+                    cell.font = bold_font
+                else:
+                    cell.value = _build_rich_text(value, line_spans, cell.font)
+            else:
+                cell.value = value
+                if isinstance(cell.value,str):cell.data_type='s'
             parts.append({'cell':cell.coordinate,'join_before':join})
         if placement.get('matrix_cell'):
             if len(lines) == 1 and (phys_end > start or end_col > old.column):
@@ -518,7 +567,7 @@ def _render(spec, out_path, content_map_path=None):
         ws.sheet_view.showGridLines = spec.get('show_grid_lines', False); ws.sheet_view.zoomScale = 100
         ws.sheet_format.defaultRowHeight = 18
         default, widths = sheet_widths(sheet, theme['size'])
-        local_tables = table_widths_conflict(sheet,theme['size'])
+        local_tables = panels or table_widths_conflict(sheet,theme['size'])
         ws.sheet_format.defaultColWidth = default
         for col, width in widths.items():
             ws.column_dimensions[get_column_letter(col)].width = width
@@ -527,59 +576,66 @@ def _render(spec, out_path, content_map_path=None):
         last_col = max([BODY_START+3]+list(widths))
         while pixels(BODY_START, last_col) < BODY_PIXEL_BUDGET:
             last_col += 1
-        panel_right = max(23, last_col+int(panels))
+        banner_pixels = 22 * column_pixels(DEFAULT_COLUMN_WIDTH)
+        panel_right = last_col + int(panels)
+        while pixels(2, panel_right) < banner_pixels:
+            panel_right += 1
         ws.freeze_panes = 'B4'
         r = 2; block_start = BODY_START; last_was_heading = False
         panel_start = None; panel_header = None
         evidence = content_map.setdefault(sheet['name'], [])
         placements = {}
         image_rows = set()
+        panel_padding_rows = set()
 
         def ref(cell, comment=False):
             if comment:
                 return {'cell': cell.coordinate, 'comment': True}
             return {'cell': cell.coordinate, **placements[cell.coordinate]}
 
-        def end_for(text, col, size=None, limit=None):
-            need=max(text_pixels(line,size or theme['size']) for line in str(text if text is not None else '').split('\n'))
+        def end_for(text, col, size=None, limit=None, indent=0):
+            need=max(text_pixels(line,size or theme['size']) for line in str(text if text is not None else '').split('\n')) + indent * INDENT_STEP_PX
             end=col
             while content_capacity(pixels(col,end))<need:
                 end+=1
                 if end>16384:raise ValueError('完整表述超过Excel列数限制，请先整理源稿')
             return end
 
-        def box(row, col, end, text, *, bold=False, fill=None, color=None, size=None, border=False):
+        def box(row, col, end, text, *, bold=False, fill=None, color=None, size=None, table_cell=False, indent=0, bold_spans=None):
             end=max(col,end)
             size=size or theme['size']
-            end=max(end,end_for(text,col,size))
+            end=max(end,end_for(text,col,size,indent=indent))
             cell=ws.cell(row,col,text)
             if isinstance(text,str):cell.data_type='s'
             cell.font=Font(name=theme['font'],size=size,bold=bold,color=color or theme['text'])
-            cell.alignment=Alignment(horizontal='left',vertical='center',wrap_text=False,shrink_to_fit=False)
-            edge=Side(style='thin',color=theme['border'])
+            cell.alignment=Alignment(horizontal='left',vertical='center',wrap_text=False,shrink_to_fit=False,indent=indent)
             for c in range(col,end+1):
                 part=ws.cell(row,c)
                 if fill:part.fill=PatternFill('solid',fgColor=fill)
-                if border and spec.get('table_borders', False):part.border=Border(left=edge,right=edge,top=edge,bottom=edge)
-            placements[cell.coordinate]={'end_col':end,'mode':'spill','table_cell':border}
+            placement={'end_col':end,'mode':'spill','table_cell':table_cell}
+            if indent:
+                placement['indent']=indent
+            if bold_spans:
+                placement['bold_spans']=bold_spans
+            placements[cell.coordinate]=placement
             return cell
 
         def gap(count=1):
             nonlocal r
             trailing=0
             for rr in range(r-1,3,-1):
-                if rr in image_rows or any(ws.cell(rr,c).value is not None for c in range(1,panel_right+1)):break
+                if rr in image_rows or rr in panel_padding_rows or any(ws.cell(rr,c).value is not None for c in range(1,panel_right+1)):break
                 trailing+=1
             r+=max(0,count-trailing)
 
-        def prose(text, *, bold=False, fill=None, col=None, size=None, track=True):
+        def prose(text, *, bold=False, fill=None, col=None, size=None, track=True, indent=0, gap_after=None, bold_spans=None):
             nonlocal r, last_was_heading
             last_was_heading = False
             col = block_start if col is None else col
-            cell = box(r, col, last_col, text, bold=bold, fill=fill, size=size)
+            cell = box(r, col, last_col, text, bold=bold, fill=fill, size=size, indent=indent, bold_spans=bold_spans)
             if track: evidence.append(ref(cell))
             r += 1
-            if bold: gap()
+            if (bold if gap_after is None else gap_after): gap()
             return cell
 
         def heading(text, major, col=None):
@@ -604,16 +660,28 @@ def _render(spec, out_path, content_map_path=None):
             values=[[c['name'] for c in columns]]+block.get('rows',[])
             fits=all(end_for(row[i],a)<=b for row in values for i,(a,b) in enumerate(native))
             ranges=native if fits and not local_tables and not block.get('column_spans') else local_table_ranges(block,block_start,last_col,widths,default,theme['size'])
+            table_left, table_right = ranges[0][0], ranges[-1][1]
+            record_edge = Side(style='thin', color=theme['record_border']) if spec.get('table_borders', True) else None
             for ci,col in enumerate(columns):
-                cell=box(r,*ranges[ci],col['name'],fill=theme['header'],border=True)
+                cell=box(r,*ranges[ci],col['name'],fill=theme['header'],table_cell=True)
                 evidence.append(ref(cell))
             r+=1
-            for values in block.get('rows',[]):
+            cell_spans = block.get('cell_bold_spans') or {}
+            for ri, values in enumerate(block.get('rows',[])):
                 for ci,value in enumerate(values):
                     pending=isinstance(value,str) and ('【待定】' in value or value in ('待定','待评审','待核对'))
                     cell=box(r,*ranges[ci],value,bold=columns[ci].get('role') in ('key','group'),
-                             fill=theme['pending'] if pending else None,border=True)
+                             fill=theme['pending'] if pending else None,table_cell=True,
+                             bold_spans=cell_spans.get(f'{ri},{ci}'))
                     evidence.append(ref(cell))
+                if record_edge is not None:
+                    for c in range(table_left, table_right + 1):
+                        ws.cell(r, c).border = Border(
+                            left=record_edge if c == table_left else Side(),
+                            right=record_edge if c == table_right else Side(),
+                            top=record_edge,
+                            bottom=record_edge,
+                        )
                 r+=1
             last_was_heading=False;gap()
 
@@ -886,12 +954,19 @@ def _render(spec, out_path, content_map_path=None):
             gap()
 
         def close_panel():
-            nonlocal panel_start,panel_header
+            nonlocal panel_start,panel_header,r
             if panel_start is None:return
-            right=max([panel_right]+[p['end_col'] for addr,p in placements.items() if panel_start<=ws[addr].row<r]+
+            right=max([panel_right]+[p['end_col']+(1 if p.get('table_cell') or p.get('matrix_cell') else 0)
+                                     for addr,p in placements.items() if panel_start<=ws[addr].row<r]+
                       [e['end_col'] for e in evidence if e.get('kind')=='image' and panel_start<=ws[e['cell']].row<r])
             end=r-1
-            while end>panel_start and end not in image_rows and not any(ws.cell(end,c).value is not None for c in range(1,last_col+1)):end-=1
+            while end>panel_start and end not in image_rows and not any(ws.cell(end,c).value is not None for c in range(1,right+1)):end-=1
+            if any(placements.get(ws.cell(end,c).coordinate,{}).get('table_cell')
+                   or placements.get(ws.cell(end,c).coordinate,{}).get('matrix_cell')
+                   for c in range(2,right+1)):
+                end+=1
+                panel_padding_rows.add(end)
+                r=max(r,end+1)
             edge=Side(style='thin',color='68727C')
             for rr in range(panel_start,end+1):
                 for cc in range(2,right+1):
@@ -906,7 +981,8 @@ def _render(spec, out_path, content_map_path=None):
             panel_start=None;panel_header=None
 
         title=sheet.get('title') or sheet['name']
-        evidence.append(ref(box(r,2,max(panel_right,23),title,bold=True,fill=theme['title'],color=theme['title_text'],size=12)))
+        title_cell=box(r,2,panel_right,title,bold=True,fill=theme['title'],color=theme['title_text'],size=12)
+        evidence.append(ref(title_cell))
         r+=2
         if sheet.get('_toc'):
             for line in spec.get('summary','').splitlines():prose(line)
@@ -920,6 +996,7 @@ def _render(spec, out_path, content_map_path=None):
                 for line in spec['summary'].splitlines():prose(line)
                 gap()
             if sheet.get('purpose'):prose(sheet['purpose']);gap()
+            prev_kind=None; prev_list_item=False
             for block in sheet.get('blocks',[]):
                 kind=block.get('type','table');block_start=BODY_START+block_indent(block)
                 if panels and kind=='h1':
@@ -929,15 +1006,34 @@ def _render(spec, out_path, content_map_path=None):
                 if kind=='table':
                     {'table':table,'matrix':matrix,'prose':narrative,'compact-rules':compact_rules}[block['presentation']](block)
                 elif kind in ('h1','h2'):heading(block['text'],kind=='h1',block_start if block.get('indent') else None)
-                elif kind in ('note','callout'):
-                    prose(block['text'],bold=kind=='callout' or block.get('emphasis',False),fill=theme['pending'] if kind=='callout' else None)
+                elif kind=='callout':
+                    if r>4 and not last_was_heading: gap()
+                    prose(block['text'],bold=True,fill=theme['pending'])
+                elif kind=='note':
+                    if prev_kind=='note' and not (prev_list_item and bool(block.get('list_item'))):
+                        gap()
+                    if block.get('lead_in') and '\n' in block['text']:
+                        head, body = block['text'].split('\n', 1)
+                        body_spans = block['bold_spans'][1:] if block.get('bold_spans') else None
+                        prose(head, bold=True, gap_after=False)
+                        prose(body, indent=2, bold_spans=body_spans)
+                    else:
+                        prose(block['text'],bold=block.get('emphasis',False),bold_spans=block.get('bold_spans'))
                 elif kind=='image':diagram(block)
                 elif kind=='spacer':gap()
                 else:raise ValueError(f'未知内容块：{kind}')
+                prev_kind=kind
+                prev_list_item=bool(block.get('list_item')) if kind=='note' else False
         close_panel()
+        sheet_right=max([panel_right]+[p['end_col'] for p in placements.values()]+
+                        [e['end_col'] for e in evidence if e.get('kind')=='image'])
+        if sheet_right>placements[title_cell.coordinate]['end_col']:
+            for c in range(placements[title_cell.coordinate]['end_col']+1,sheet_right+1):
+                ws.cell(title_cell.row,c).fill=PatternFill('solid',fgColor=theme['title'])
+            placements[title_cell.coordinate]['end_col']=sheet_right
         ws,final_row=uniform_rows(wb,ws,evidence,placements,r)
         validate_image_clearance(ws,evidence)
-        ws.print_options.gridLines=False;ws.print_area=f'A1:{get_column_letter(max(panel_right,ws.max_column))}{final_row}'
+        ws.print_options.gridLines=False;ws.print_area=f'A1:{get_column_letter(max(sheet_right,ws.max_column))}{final_row}'
         ws.sheet_properties.pageSetUpPr.fitToPage=True
         ws.page_setup.orientation='landscape';ws.page_setup.paperSize=ws.PAPERSIZE_A3
         ws.page_setup.fitToWidth=1;ws.page_setup.fitToHeight=0
