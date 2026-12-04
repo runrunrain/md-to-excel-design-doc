@@ -251,7 +251,8 @@ class ManuscriptTest(TestCase):
                 "<!-- roles: key, text -->\n"
                 "| 字段 | 规则 |\n"
                 "| --- | --- |\n"
-                "| 开始时间 | **必填**：<br>1. **动作**：按规则填。 |\n"
+                "| 开始时间 | **必填**：<br>1. **动作**：按规则填。<br>沿阵前进补入 `阵位槽位模式` 区分 `沿寻路／沿方阵` 。 |\n"
+                "| 混排 | 保留 `A + B` 表达式，and `two words` here。<br>填入 **执行状态** 后结束。<br>原文 分隔 |\n"
                 "| 公式护栏 | =1+1 |\n",
                 encoding="utf-8",
             )
@@ -261,9 +262,13 @@ class ManuscriptTest(TestCase):
             wb_plain = load_workbook(output)
             ws_plain = wb_plain["明细"]
             plain_vals = [str(c.value) for row in ws_plain for c in row if c.value is not None]
-            self.assertIn("1. 必填项：说明包含 代码词 正文。", plain_vals)
+            self.assertIn("1. 必填项：说明包含代码词正文。", plain_vals)
             self.assertIn("必填：", plain_vals)
             self.assertIn("1. 动作：按规则填。", plain_vals)
+            self.assertIn("沿阵前进补入阵位槽位模式区分沿寻路／沿方阵。", plain_vals)
+            self.assertIn("保留 A + B 表达式，and two words here。", plain_vals)
+            self.assertIn("填入执行状态后结束。", plain_vals)
+            self.assertIn("原文 分隔", plain_vals)
             self.assertFalse(any("**" in v for v in plain_vals))
             formula_cell = next(c for row in ws_plain for c in row if c.value == "=1+1")
             self.assertEqual(formula_cell.data_type, "s")
@@ -291,6 +296,9 @@ class ManuscriptTest(TestCase):
             self.assertFalse(sub_cell.value[0].font.b)
             self.assertTrue(sub_cell.value[1].font.b)
             self.assertEqual(sub_cell.value[1].text, "动作")
+            state_cell = next(c for row in ws_rich for c in row if str(c.value) == "填入执行状态后结束。")
+            self.assertTrue(state_cell.value[1].font.b)
+            self.assertEqual(state_cell.value[1].text, "执行状态")
             wb_rich.close()
 
 

@@ -51,30 +51,57 @@ def has_explicit_sheets(lines):
     return False
 
 
+INLINE_CODE_RE = re.compile(r"(?<!`)`([^`]+)`(?!`)")
 BOLD_SPAN_RE = re.compile(r"\*\*(.+?)\*\*")
 ALL_BOLD_LINE_RE = re.compile(r"^\*\*(?:(?!\*\*).)+\*\*[:：]?$")
+
+
+def inline_padding(left, right):
+    if not left or not right:
+        return False
+    if left in "（【《〈「『〔“‘" or right in "，。；：！？、）】》〉」』〕”’":
+        return True
+    return all(unicodedata.category(ch) == "Lo" and unicodedata.east_asian_width(ch) == "W"
+               for ch in (left, right))
+
+
+def inline_parts(text, pattern):
+    """Split plain and marked text, removing Chinese padding outside the marks."""
+    parts = pattern.split(text)
+    for index in range(0, len(parts), 2):
+        plain = parts[index]
+        left = parts[index - 1][-1:] if index else ""
+        right = parts[index + 1][:1] if index + 1 < len(parts) else ""
+        unpadded = plain.strip(" ")
+        if not unpadded:
+            if inline_padding(left, right):
+                parts[index] = ""
+            continue
+        if inline_padding(left, unpadded[0]):
+            plain = plain.lstrip(" ")
+        if inline_padding(unpadded[-1], right):
+            plain = plain.rstrip(" ")
+        parts[index] = plain
+    return parts
 
 
 def clean_cell_with_spans(c):
     c = c.strip()
     c = re.sub(r"<br\s*/?>", "\n", c, flags=re.I)
-    c = re.sub(r"(?<!`)`([^`]+)`(?!`)", r"\1", c)
+    c = "".join(inline_parts(c, INLINE_CODE_RE))
     clean_lines, line_spans = [], []
     has_any = False
     for line in c.split("\n"):
         pos = 0
-        out = []
+        parts = inline_parts(line, BOLD_SPAN_RE)
         spans = []
-        for m in BOLD_SPAN_RE.finditer(line):
-            out.append(line[pos:m.start()])
-            start = sum(len(x) for x in out)
-            inner = m.group(1)
-            out.append(inner)
-            spans.append([start, start + len(inner)])
-            pos = m.end()
-            has_any = True
-        out.append(line[pos:])
-        clean_lines.append("".join(out))
+        for index, part in enumerate(parts):
+            end = pos + len(part)
+            if index % 2:
+                spans.append([pos, end])
+            pos = end
+        has_any |= bool(spans)
+        clean_lines.append("".join(parts))
         line_spans.append(spans)
     return "\n".join(clean_lines), (line_spans if has_any else None)
 
