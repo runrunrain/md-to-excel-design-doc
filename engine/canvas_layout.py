@@ -23,35 +23,6 @@ CELL_PADDING_PX = 10
 INDENT_STEP_PX = 14
 
 
-def _build_rich_text(text, spans, font):
-    from openpyxl.cell.rich_text import CellRichText, TextBlock
-    from openpyxl.cell.text import InlineFont
-
-    if not text or not spans:
-        return text
-    color_rgb = (
-        font.color.rgb
-        if (font.color and getattr(font.color, 'type', None) == 'rgb' and font.color.rgb)
-        else THEME['text']
-    )
-    f_norm = InlineFont(rFont=font.name or THEME['font'], sz=font.sz or THEME['size'], b=False, color=color_rgb)
-    f_bold = InlineFont(rFont=font.name or THEME['font'], sz=font.sz or THEME['size'], b=True, color=color_rgb)
-    blocks = []
-    pos = 0
-    n = len(text)
-    for start, end in sorted(spans):
-        s = max(pos, min(n, start))
-        e = max(s, min(n, end))
-        if s > pos:
-            blocks.append(TextBlock(f_norm, text[pos:s]))
-        if e > s:
-            blocks.append(TextBlock(f_bold, text[s:e]))
-        pos = e
-    if pos < n:
-        blocks.append(TextBlock(f_norm, text[pos:]))
-    return CellRichText(blocks) if blocks else text
-
-
 @lru_cache(maxsize=16)
 def _yahei_fonts(size):
     """Measure the default face when available; keep Pillow optional."""
@@ -456,19 +427,17 @@ def uniform_rows(wb, source, evidence, placements, row_limit):
             line_spans = bs[offset] if (bs and offset < len(bs) and bs[offset]) else None
             if len(lines) == 1 and not isinstance(old.value, str):
                 cell.value = old.value
-            elif line_spans and not old.font.bold and isinstance(value, str) and not value.startswith('='):
-                stripped_len = len(value.rstrip(':：'))
-                if len(line_spans) == 1 and line_spans[0][0] == 0 and line_spans[0][1] >= stripped_len and stripped_len > 0:
-                    cell.value = value
-                    cell.data_type = 's'
+            else:
+                # Feishu's XLSX importer can drop cells written as inline rich text.
+                cell.value = value
+                cell.data_type = 's'
+                text_length = len(value.rstrip(':：'))
+                if (line_spans and len(line_spans) == 1 and not old.font.bold
+                        and not value.startswith('=') and line_spans[0][0] == 0
+                        and 0 < text_length <= line_spans[0][1]):
                     bold_font = copy(cell.font)
                     bold_font.bold = True
                     cell.font = bold_font
-                else:
-                    cell.value = _build_rich_text(value, line_spans, cell.font)
-            else:
-                cell.value = value
-                if isinstance(cell.value,str):cell.data_type='s'
             parts.append({'cell':cell.coordinate,'join_before':join})
         if placement.get('matrix_cell'):
             if len(lines) == 1 and (phys_end > start or end_col > old.column):

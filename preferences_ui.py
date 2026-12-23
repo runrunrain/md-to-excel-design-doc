@@ -1,4 +1,5 @@
 """Desktop preferences and update checking."""
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import subprocess
@@ -150,8 +151,10 @@ def show_settings(root, target, preferences, save, open_updates=False):
         if not messagebox.askokcancel(title, "程序会关闭并在操作完成后重新打开。", parent=window):
             return
         try:
+            # The launcher restarts the GUI after this one-file process exits.
+            env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
             subprocess.Popen([str(cli_path(target)), "--gui-maintenance", *args],
-                             creationflags=subprocess.CREATE_NO_WINDOW)
+                             creationflags=subprocess.CREATE_NO_WINDOW, env=env)
         except OSError as exc:
             messagebox.showerror(title, str(exc), parent=window)
             return

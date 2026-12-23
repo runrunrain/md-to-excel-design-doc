@@ -10,6 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from converter import convert
+from bindings import BindingStore, SyncJob, digest, key as binding_key, sync_batch
 from release_manager import VERSION
 from settings import SettingsStore
 
@@ -60,6 +61,8 @@ class Item:
     state:str="待转换"
     detail:str=""
     output:Path|None=None
+    checksum:str=""
+    manuscript:str=""
 
 
 class Window:
@@ -72,6 +75,8 @@ class Window:
         self.target = (Path(sys.executable) if getattr(sys, "frozen", False)
                        else Path(__file__).with_name("MD-to-Excel.exe"))
         self.settings_store = SettingsStore(self.target)
+        self.store = BindingStore(self.settings_store.path.with_name("bindings.sqlite3"))
+        self.bindings = {}
         self.preferences = self.settings_store.load()
         self.folder = tk.StringVar(value=self.preferences.output_dir)
         self.status = tk.StringVar(value="就绪")
@@ -97,15 +102,22 @@ class Window:
         work.columnconfigure(0,weight=1);work.rowconfigure(1,weight=1)
         title=tk.Frame(work,bg=PAPER);title.grid(row=0,column=0,columnspan=2,sticky="ew",pady=(0,13))
         label(title,"Markdown  →  Excel",21,bold=True).pack(side="left")
+        self.sync = button(title, "同步选中", self.sync_selected, True)
+        self.sync.pack(side="right")
+        self.bind_button = button(title, "飞书绑定…", self.manage_bindings)
+        self.bind_button.pack(side="right", padx=6)
+        self.publish = button(title, "单独发布 XLSX…", self.publish_workbook)
+        self.publish.pack(side="right")
         left=tk.Frame(work,bg=WHITE,highlightthickness=1,highlightbackground=LINE)
         left.grid(row=1,column=0,sticky="nsew",padx=(0,14))
         bar=tk.Frame(left,bg=WHITE,padx=12,pady=9);bar.pack(fill="x")
         self.count=label(bar,"文档队列",11,bold=True);self.count.pack(side="left")
         self.add=button(bar,"＋ 添加文档",self.choose);self.add.pack(side="right")
         self.remove=button(bar,"移除",self.remove_selected);self.remove.pack(side="right",padx=6)
+        button(bar,"全选",lambda: self.table.selection_set(self.table.get_children())).pack(side="right")
         pane=tk.Frame(left,bg=WHITE);pane.pack(fill="both",expand=True)
-        self.table=ttk.Treeview(pane,style="Queue.Treeview",columns=("name","state"),show="headings",selectmode="extended")
-        for col,title,width in (("name","文件名",290),("state","状态",100)):
+        self.table=ttk.Treeview(pane,style="Queue.Treeview",columns=("name","state","cloud"),show="headings",selectmode="extended")
+        for col,title,width in (("name","文件名",215),("state","状态",90),("cloud","飞书目标",140)):
             self.table.heading(col,text=title,anchor="w")
             self.table.column(col,width=width,minwidth=55,stretch=col=="name",anchor="w")
         scroll=ttk.Scrollbar(pane,command=self.table.yview)
@@ -120,6 +132,7 @@ class Window:
         for widget in (self.empty,*self.empty.winfo_children()):
             widget.bind("<Button-1>",lambda _:self.choose());widget.configure(cursor="hand2")
         self.table.bind("<<TreeviewSelect>>",lambda _:self.selection())
+        self.table.bind("<Control-a>", lambda _: self.table.selection_set(self.table.get_children()))
         self.table.bind("<Double-1>",lambda _:self.open_result())
         self.table.bind("<Return>",lambda _:self.open_result())
         side=tk.Frame(work,bg="#eeefe7",width=252,padx=17,pady=14);side.grid(row=1,column=1,sticky="nsew")
@@ -144,19 +157,25 @@ class Window:
         root.bind("<Control-o>",lambda _:self.choose());root.bind("<Control-Return>",lambda _:self.run())
         root.bind("<Delete>",lambda _:self.remove_selected() if root.focus_get()==self.table else None)
         root.protocol("WM_DELETE_WINDOW",self.close);self.controls();self.selection()
+        self.refresh_bindings()
 
     def selection(self):
         selected=self.table.selection()
         key=selected[0] if selected else None
         item=self.entries.get(key)
         text=(item.detail or key) if item else "选择文档后可查看路径、转换结果和错误详情。"
+        binding = self.bindings.get(binding_key(key)) if key else None
+        if binding:
+            text += f"\n\n飞书 · {binding.title}\n{binding.url}"
+        self.sync.configure(text=f"同步选中 ({len(selected)})" if selected else "同步选中",
+                            state="normal" if selected and not self.busy else "disabled")
         self.detail.configure(state="normal");self.detail.delete("1.0","end")
         self.detail.insert("1.0",text);self.detail.configure(state="disabled")
         self.openfile.configure(state="normal" if item and item.output else "disabled")
         self.remove.configure(state="normal" if selected and not self.busy else "disabled")
 
     def controls(self):
-        for widget in (self.add,self.browse,self.settings_button,self.version_button):
+        for widget in (self.add,self.browse,self.settings_button,self.version_button,self.publish,self.bind_button):
             widget.configure(state="disabled" if self.busy else "normal")
         self.start.configure(state="normal" if self.entries and self.folder.get() and not self.busy else "disabled")
         self.open.configure(state="normal" if self.folder.get() and Path(self.folder.get()).is_dir() else "disabled")
@@ -167,6 +186,69 @@ class Window:
         if not self.busy and any(x.state=="失败" for x in self.entries.values()):self.retry.pack(side="right",padx=4)
         else:self.retry.pack_forget()
         self.selection()
+
+    def refresh_bindings(self):
+        try:
+            self.bindings = self.store.all()
+        except Exception as exc:
+            self.bindings = {}
+            messagebox.showerror("读取飞书绑定失败", str(exc), parent=self.root)
+        for path in self.entries:
+            binding = self.bindings.get(binding_key(path))
+            self.table.set(path, "cloud", binding.title if binding else "未绑定")
+        self.selection()
+
+    def manage_bindings(self):
+        from binding_ui import manage_bindings
+        manage_bindings(self)
+
+    def sync_selected(self):
+        from binding_ui import confirm_batch
+        if self.busy:
+            return
+        self.refresh_bindings()
+        jobs, skipped = [], []
+        for path in self.table.selection():
+            binding = self.bindings.get(binding_key(path))
+            item = self.entries[path]
+            if not binding or not item.output:
+                skipped.append(Path(path).name + (" · 未绑定" if not binding else " · 请先转换"))
+                continue
+            jobs.append(SyncJob(binding, item.output, item.checksum, item.manuscript))
+        if not jobs:
+            messagebox.showinfo("没有可同步的文档", "请先完成转换与飞书绑定，再选择要同步的文档。", parent=self.root)
+            return
+        if not confirm_batch(self.root, jobs, skipped):
+            return
+        self.busy = True
+        self.controls()
+        self.status.set("正在同步到飞书…")
+        self.progress.configure(maximum=len(jobs), value=0)
+        paths = {binding_key(p): p for p in self.entries}
+        originals = {p: self.entries[p] for p in paths.values()}
+        for job in jobs:
+            self.table.set(paths[binding_key(job.binding.path)], "state", "等待同步")
+
+        def worker():
+            good = 0
+            def notify(job, state, msg):
+                nonlocal good
+                path = paths[binding_key(job.binding.path)]
+                original = originals[path]
+                good += int(state == "已同步")
+                detail = f"{original.output}\n{msg}"
+                self.events.put((path, Item(state, detail, original.output, original.checksum, original.manuscript)))
+            sync_batch(self.store, jobs, notify)
+            self.events.put((None, (good, len(jobs), len(skipped))))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.poll()
+
+    def publish_workbook(self):
+        from publish_ui import show_publish
+        selected = self.table.selection()
+        workbook = self.entries[selected[0]].output if len(selected) == 1 else None
+        show_publish(self.root, workbook, self.folder.get())
 
     def manage(self, updates=False):
         from preferences_ui import show_settings
@@ -203,7 +285,8 @@ class Window:
             p=Path(name).resolve();key=str(p)
             if key in self.entries:continue
             self.entries[key]=Item()
-            self.table.insert("","end",iid=key,values=(p.name,"待转换"))
+            binding = self.bindings.get(binding_key(p))
+            self.table.insert("","end",iid=key,values=(p.name,"待转换",binding.title if binding else "未绑定"))
             if not self.folder.get():self.folder.set(str(p.parent/"xlsx版本"))
         self.controls()
 
@@ -249,8 +332,9 @@ class Window:
             for key in paths:
                 self.events.put((key,Item("转换中")))
                 try:
+                    source_hash = digest(key)
                     output,warnings=convert(key,folder)
-                    item=Item("已完成", "\n".join([str(output),*warnings]),output);good+=1
+                    item=Item("已完成", "\n".join([str(output),*warnings]),output,digest(output),source_hash);good+=1
                 except Exception as exc:item=Item("失败",str(exc))
                 self.events.put((key,item))
             self.events.put((None,(good,len(paths))))
@@ -261,13 +345,16 @@ class Window:
         while not self.events.empty():
             key,item=self.events.get()
             if key is None:
-                good,total=item;self.busy=False
+                good,total,*skipped=item;self.busy=False
                 self.status.set(f"已完成 {good} 份"+(f"   /   失败 {total-good} 份" if total!=good else ""))
+                if skipped:
+                    self.status.set(f"已同步 {good} 份 / 失败 {total-good} 份 / 跳过 {skipped[0]} 份")
                 self.controls();return
             self.entries[key]=item
-            self.table.item(key,values=(Path(key).name,item.state),tags=(item.state,))
+            self.table.set(key,"state",item.state)
+            self.table.item(key,tags=("失败" if item.state=="同步失败" else item.state,))
             self.table.see(key)
-            if item.state!="转换中":self.progress.configure(value=self.progress["value"]+1)
+            if item.state not in ("转换中","同步中"):self.progress.configure(value=self.progress["value"]+1)
             if not self.table.selection():self.table.selection_set(key)
             self.selection()
         self.root.after(100,self.poll)

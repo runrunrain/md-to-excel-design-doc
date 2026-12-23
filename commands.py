@@ -50,6 +50,15 @@ def parser():
         cmd=sub.add_parser(name,help="检查 MD 与配图" if name=="check" else "导出可编辑工作簿")
         cmd.add_argument("files",nargs="+",type=Path)
         if name=="convert":cmd.add_argument("-o","--output",required=True,type=Path)
+    publish = sub.add_parser("publish", help="预检或替换飞书电子表格（整簿）")
+    publish.add_argument("workbook", type=Path, help="转换完成的 XLSX")
+    publish.add_argument("--url", required=True, help="飞书知识库或电子表格链接")
+    mode = publish.add_mutually_exclusive_group()
+    mode.add_argument("--yes", action="store_true", help="备份并替换全部页签")
+    mode.add_argument("--dry-run", action="store_true", help="只读预检（默认）")
+    publish.add_argument("--backup-dir", type=Path, help="本地备份目录，默认在工作簿旁的飞书备份")
+    publish.add_argument("--expected-revision", type=int, help="锁定预检得到的飞书版本")
+    publish.add_argument("--expected-sha256", help="锁定预检得到的本地工作簿")
     u=sub.add_parser("update",help="检查、安装或回退版本").add_subparsers(dest="action",required=True)
     for a in ("status","check","apply","rollback"):
         cmd=u.add_parser(a)
@@ -62,6 +71,14 @@ def parser():
 
 
 def execute(args,target):
+    if args.command == "publish":
+        from feishu import Publication
+        task = Publication(args.workbook, args.url)
+        if args.expected_revision is not None and args.expected_revision != task.original["revision"]:
+            raise ValueError("飞书版本已变化，请重新预检")
+        if args.expected_sha256 is not None and args.expected_sha256 != task.digest:
+            raise ValueError("本地工作簿已变化，请重新预检")
+        return (task.publish(args.backup_dir) if args.yes else task.preview()), 0
     if args.command=="version":return {"version":VERSION,"platform":"windows-x64"},0
     if args.command=="skill":return skill(target,args.action=="install",args.skills_dir),0
     if args.command=="update":

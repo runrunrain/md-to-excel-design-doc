@@ -239,9 +239,7 @@ class ManuscriptTest(TestCase):
             self.assertEqual(li2.row, li1.row + 1)
             wb.close()
 
-    def test_inline_bold_renders_rich_text_and_full_line_bold_without_breaking_plain_read(self):
-        from openpyxl.cell.rich_text import CellRichText
-
+    def test_inline_bold_exports_as_plain_text_and_full_line_bold_keeps_its_style(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             path = root / "行内加粗测试.md"
@@ -258,10 +256,11 @@ class ManuscriptTest(TestCase):
             )
             output, _ = convert(path, root)
 
-            # 普通读取：无 ** 残留且公式保持字符串
-            wb_plain = load_workbook(output)
-            ws_plain = wb_plain["明细"]
-            plain_vals = [str(c.value) for row in ws_plain for c in row if c.value is not None]
+            # 即使读取器保留富文本，也应读到普通字符串。
+            workbook = load_workbook(output, rich_text=True)
+            cells = {c.value: c for row in workbook["明细"] for c in row if c.value is not None}
+            plain_vals = list(cells)
+            self.assertTrue(all(isinstance(value, str) for value in plain_vals))
             self.assertIn("1. 必填项：说明包含代码词正文。", plain_vals)
             self.assertIn("必填：", plain_vals)
             self.assertIn("1. 动作：按规则填。", plain_vals)
@@ -270,36 +269,12 @@ class ManuscriptTest(TestCase):
             self.assertIn("填入执行状态后结束。", plain_vals)
             self.assertIn("原文 分隔", plain_vals)
             self.assertFalse(any("**" in v for v in plain_vals))
-            formula_cell = next(c for row in ws_plain for c in row if c.value == "=1+1")
-            self.assertEqual(formula_cell.data_type, "s")
-            wb_plain.close()
-
-            # 富文本读取：验证行内加粗分段与整行粗体
-            wb_rich = load_workbook(output, rich_text=True)
-            ws_rich = wb_rich["明细"]
-            note_cell = next(
-                c for row in ws_rich for c in row
-                if c.value is not None and "说明包含" in str(c.value)
-            )
-            self.assertIsInstance(note_cell.value, CellRichText)
-            self.assertTrue(note_cell.value[0].font.b)
-            self.assertEqual(note_cell.value[0].text, "1. 必填项")
-            self.assertEqual(note_cell.value[0].font.rFont, "Microsoft YaHei")
-            self.assertEqual(note_cell.value[0].font.sz, 10.5)
-            self.assertFalse(note_cell.value[1].font.b)
-
-            req_cell = next(c for row in ws_rich for c in row if str(c.value) == "必填：")
-            self.assertTrue(req_cell.font.bold)
-
-            sub_cell = next(c for row in ws_rich for c in row if c.value is not None and "按规则填" in str(c.value))
-            self.assertIsInstance(sub_cell.value, CellRichText)
-            self.assertFalse(sub_cell.value[0].font.b)
-            self.assertTrue(sub_cell.value[1].font.b)
-            self.assertEqual(sub_cell.value[1].text, "动作")
-            state_cell = next(c for row in ws_rich for c in row if str(c.value) == "填入执行状态后结束。")
-            self.assertTrue(state_cell.value[1].font.b)
-            self.assertEqual(state_cell.value[1].text, "执行状态")
-            wb_rich.close()
+            self.assertEqual(cells["=1+1"].data_type, "s")
+            self.assertTrue(cells["必填："].font.bold)
+            self.assertFalse(cells["1. 必填项：说明包含代码词正文。"].font.bold)
+            self.assertFalse(cells["1. 动作：按规则填。"].font.bold)
+            self.assertFalse(cells["填入执行状态后结束。"].font.bold)
+            workbook.close()
 
 
 if __name__ == "__main__":
