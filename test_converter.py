@@ -328,7 +328,7 @@ class ManuscriptTest(TestCase):
             self.assertEqual(ws.freeze_panes, "A4")
             for r in (1, 2, 3):
                 for c in range(1, 6):
-                    self.assertEqual(ws.cell(r, c).fill.fgColor.rgb[-6:], "DEE0E3")
+                    self.assertEqual(ws.cell(r, c).fill.fgColor.rgb[-6:], "E5EDF5")
             for c in range(1, 6):
                 self.assertIsNone(ws.cell(4, c).fill.patternType)
 

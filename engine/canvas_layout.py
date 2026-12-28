@@ -535,7 +535,7 @@ def _render_config_table(wb, sheet, theme, content_map):
 
     font_size = 10
     base_font = Font(name=theme['font'], size=font_size, bold=False, color=theme['text'])
-    header_fill = PatternFill('solid', fgColor='DEE0E3')
+    header_fill = PatternFill('solid', fgColor=theme['header'])
 
     col_widths = []
     data_aligns = []
