@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -170,8 +171,19 @@ class Publication:
         if result.get("failed_count") or result.get("success") is False:
             raise RuntimeError("飞书批量操作未全部成功，请核对表格当前状态")
 
-    def export(self, path, expected):
-        self.sheets("workbook-export", "--output-path", "./" + path.name, cwd=path.parent)
+    def export(self, path, expected, progress=lambda _: None):
+        # Retry only the read, never the surrounding publication or any writes.
+        for delay in (5, 15, 30, 60, None):
+            try:
+                self.sheets("workbook-export", "--output-path", "./" + path.name, cwd=path.parent)
+                break
+            except RuntimeError as exc:
+                if path.exists() or not re.search(r"too many requests?|rate[ _-]?limit|\b429\b|限流", str(exc), re.I):
+                    raise
+                if delay is None:
+                    raise RuntimeError("飞书导出持续限流，已重试 4 次。请稍后核对云端状态。") from exc
+                progress(f"飞书导出限流，{delay} 秒后重试…")
+                time.sleep(delay)
         if not path.is_file():
             raise RuntimeError("未取得飞书导出的 XLSX 文件")
         wb = load_workbook(path)
@@ -258,7 +270,7 @@ class Publication:
         backup = root / f"{self.source.stem}-{stamp}-{self.prefix[-6:]}.xlsx"
         old = sheet_ids(self.original)
         progress("备份飞书原表…")
-        before = self.export(backup, old)
+        before = self.export(backup, old, progress)
         if self.info()["revision"] != self.original["revision"]:
             raise ValueError("预检后飞书表格已修改，请重新预检")
         step = "暂存"
@@ -272,7 +284,7 @@ class Publication:
                 if (sheet_ids(staged) != old + new or
                         staged["revision"] != self.original["revision"] + 1 + changes):
                     raise ValueError("暂存期间页签或版本变化与预期不符，可能有其他人同时编辑")
-                check = self.export(Path(tmp) / "check.xlsx", old + new)
+                check = self.export(Path(tmp) / "check.xlsx", old + new, progress)
                 for _, name in old:
                     if fingerprint(before[name]) != fingerprint(check[name]):
                         raise ValueError(f"暂存期间原表发生变化：{name}")
@@ -284,7 +296,7 @@ class Publication:
                 progress("切换并核对正式页签…")
                 final = self.switch(old, new, staged["revision"])
                 step = "切换后复核"
-                result = self.export(Path(tmp) / "final.xlsx", sheet_ids(final))
+                result = self.export(Path(tmp) / "final.xlsx", sheet_ids(final), progress)
                 for page in self.pages:
                     page.verify(result[page.title])
         except Exception as exc:

@@ -174,6 +174,25 @@ class PublishTests(TestCase):
         self.assertEqual(self.mutations[-1], "+sheet-delete")
         self.assertEqual(self.tabs[0]["sheet_id"], "new")
 
+    @patch("feishu.time.sleep")
+    def test_export_throttle_retries_only_read(self, sleep):
+        task = Publication(self.source, URL)
+        with patch.object(task, "sheets", side_effect=[RuntimeError("too many request"),
+                                                      RuntimeError("429 Too Many Requests"),
+                                                      RuntimeError("permission denied")]) as request:
+            with self.assertRaisesRegex(RuntimeError, "permission denied"):
+                task.export(self.source.parent / "backup.xlsx", [])
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [5, 15])
+        self.assertEqual([c.args[0] for c in request.call_args_list], ["workbook-export"] * 3)
+
+    @patch("feishu.time.sleep")
+    def test_export_throttle_is_bounded(self, sleep):
+        task = Publication(self.source, URL)
+        with patch.object(task, "sheets", side_effect=RuntimeError("too many request")):
+            with self.assertRaisesRegex(RuntimeError, "持续限流"):
+                task.export(self.source.parent / "backup.xlsx", [])
+        self.assertEqual(sleep.call_count, 4)
+
     def test_missing_permission_or_backup_fails_before_writes(self):
         self.deny = True
         with self.assertRaises(PermissionError):
