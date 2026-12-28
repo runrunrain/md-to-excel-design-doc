@@ -18,6 +18,25 @@ URL = "https://example.feishu.cn/wiki/ABC123?sheet=xyz"
 
 
 class WorkbookTests(TestCase):
+    def test_luban_bool_readback_only_accepts_matching_typed_fields(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "config.xlsx"
+            wb = Workbook()
+            ws = wb.active
+            for row in (["##var", "enabled", "label"], ["##type", "bool", "string"],
+                        ["##", "启用", "标签"], [None, "false", "true"], [None, "true", "note"]):
+                ws.append(row)
+            wb.save(path)
+            page, = read_pages(path.read_bytes())
+            ws["B4"], ws["B5"] = False, True
+            page.verify(ws)
+            ws["B4"] = True
+            with self.assertRaisesRegex(ValueError, "B4"):
+                page.verify(ws)
+            ws["B4"], ws["C4"] = False, True
+            with self.assertRaisesRegex(ValueError, "C4"):
+                page.verify(ws)
+
     def test_large_sheet_splits_without_repeating_merges_or_freeze(self):
         from types import SimpleNamespace
         merges = [{"range": f"A{i}:B{i}"} for i in range(1, 1036)]

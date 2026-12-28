@@ -135,6 +135,16 @@ class Page:
 
     def verify(self, ws):
         live = contents(ws)
+        # Feishu exports boolean literals as native booleans in Luban data rows.
+        if [self.values.get(k) for k in ("A1", "A2", "A3")] == ["##var", "##type", "##"]:
+            for address, value in live.items():
+                if type(value) is not bool:
+                    continue
+                row, col = coordinate_to_tuple(address)
+                expected = self.values.get(address)
+                if (row >= 4 and self.values.get(f"{letter(col)}2") == "bool"
+                        and isinstance(expected, str) and expected.lower() == str(value).lower()):
+                    live[address] = expected
         if live != self.values:
             address = next(k for k in self.values.keys() | live.keys() if live.get(k) != self.values.get(k))
             raise ValueError(f"回读内容不一致：{self.title}!{address}")
