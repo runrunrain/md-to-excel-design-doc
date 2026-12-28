@@ -75,6 +75,28 @@ def sheet_ids(info):
     return [(s["sheet_id"], s["sheet_name"]) for s in info["sheets"]]
 
 
+def style_batches(pages, names, limit=800):
+    """Bound each styles-put invocation, including a single merge-heavy sheet."""
+    batch, used = [], 0
+    for page, name in zip(pages, names, strict=True):
+        item = None
+        for field, value in page.styles.items():
+            for entry in (value if isinstance(value, list) else [value]):
+                if used == limit:
+                    yield batch
+                    batch, used, item = [], 0, None
+                if item is None:
+                    item = {"name": name}
+                    batch.append(item)
+                if isinstance(value, list):
+                    item.setdefault(field, []).append(entry)
+                else:
+                    item[field] = entry
+                used += 1
+    if batch:
+        yield batch
+
+
 def fingerprint(ws):
     # Compare old tabs from two independent exports, ignoring XLSX package metadata.
     styles = {}
@@ -170,22 +192,31 @@ class Publication:
             raise ValueError("创建临时页后，飞书页签顺序或名称异常")
         return new
 
-    def populate(self, new, folder, progress):
-        writes, layouts, grid = [], [], []
-        for page, (sid, name) in zip(self.pages, new):
+    def plan_styles(self):
+        plans = []
+        for layouts in style_batches(self.pages, self.names):
+            payload = {"styles": layouts}
+            plan = self.sheets("styles-put", "--styles", "-", "--dry-run", payload=payload)
+            plans.append((payload, len(plan["api"])))
+        return plans
+
+    def populate(self, new, folder, progress, plans):
+        writes, grid = [], []
+        for page, (sid, _) in zip(self.pages, new):
             writes.extend(page.writes(sid))
-            layouts.append(dict(page.styles, name=name))
             if page.hide_grid:
                 grid.append(operation("sheet-hide-gridline", sheet_id=sid))
         progress("写入单元格和样式…")
         # Each write request advances the revision once. styles-put can split a layout
         # into several API requests, so ask the installed CLI for its actual plan.
-        plan = self.sheets("styles-put", "--styles", "-", "--dry-run", payload={"styles": layouts})
-        changes = len(plan["api"])
+        changes = 0
         for offset in range(0, len(writes), 5):
             self.sheets("cells-set", "--writes", "-", payload=writes[offset:offset + 5])
             changes += 1
-        self.sheets("styles-put", "--styles", "-", payload={"styles": layouts})
+        for index, (payload, count) in enumerate(plans, 1):
+            progress(f"写入样式和合并区域 · {index}/{len(plans)}")
+            self.sheets("styles-put", "--styles", "-", payload=payload)
+            changes += count
         if grid:
             self.batch(grid)
             changes += 1
@@ -219,6 +250,8 @@ class Publication:
     def publish(self, backup_dir=None, progress=lambda _: None):
         if self.digest != sha256(self.source.read_bytes()).hexdigest() or resolve(self.url) != self.token:
             raise ValueError("预检后源文件或目标发生变化，请重新预检")
+        progress("预检样式和合并区域…")
+        plans = self.plan_styles()
         root = Path(backup_dir).resolve() if backup_dir else self.source.parent / "飞书备份"
         root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -233,7 +266,7 @@ class Publication:
             with tempfile.TemporaryDirectory(prefix="mdxlsx-") as tmp:
                 progress("创建临时页…")
                 new = self.stage()
-                changes = self.populate(new, Path(tmp), progress)
+                changes = self.populate(new, Path(tmp), progress, plans)
                 progress("回读校验内容、合并区域和图片…")
                 staged = self.info()
                 if (sheet_ids(staged) != old + new or

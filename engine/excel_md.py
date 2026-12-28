@@ -375,8 +375,8 @@ def parse(text):
                     spec["toc"] = False
                 elif part.startswith("sheet-layout:"):
                     value = part.split(":", 1)[1].strip()
-                    if sheet is None or value != "concept-panels":
-                        raise ValueError("sheet-layout 仅支持在工作表内声明 concept-panels")
+                    if sheet is None or value not in ("concept-panels", "config-table"):
+                        raise ValueError("sheet-layout 仅支持在工作表内声明 concept-panels 或 config-table")
                     sheet["layout"] = value
                 elif part.startswith("indent:"):
                     flush_title()

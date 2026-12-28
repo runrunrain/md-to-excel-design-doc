@@ -151,6 +151,8 @@ def matrix_structure(block):
 def inventory(spec):
     items = []
     for sheet in spec["sheets"]:
+        if sheet.get("layout") == "config-table":
+            continue
         section = ""
         for bi, block in enumerate(sheet.get("blocks", [])):
             if block.get("type") in ("h1", "h2"):
@@ -241,6 +243,8 @@ def apply_plan(spec, plan):
 
 def validate_presentations(spec):
     for sheet in spec["sheets"]:
+        if sheet.get("layout") == "config-table":
+            continue
         for block in sheet.get("blocks", []):
             if block.get("type", "table") != "table":
                 continue

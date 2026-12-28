@@ -10,7 +10,7 @@ from PIL import Image
 
 from commands import parser, execute
 from converter import convert
-from feishu import Publication, call, resolve
+from feishu import Publication, call, resolve, style_batches
 from feishu_workbook import read_pages
 
 
@@ -18,6 +18,16 @@ URL = "https://example.feishu.cn/wiki/ABC123?sheet=xyz"
 
 
 class WorkbookTests(TestCase):
+    def test_large_sheet_splits_without_repeating_merges_or_freeze(self):
+        from types import SimpleNamespace
+        merges = [{"range": f"A{i}:B{i}"} for i in range(1, 1036)]
+        page = SimpleNamespace(styles={"cell_merges": merges, "freeze": {"rows": 3}})
+        batches = list(style_batches([page], ["临时页"]))
+        self.assertEqual([len(batch[0]["cell_merges"]) for batch in batches], [800, 235])
+        self.assertEqual([m for batch in batches for m in batch[0]["cell_merges"]], merges)
+        self.assertNotIn("freeze", batches[0][0])
+        self.assertEqual(batches[1][0]["freeze"], {"rows": 3})
+
     def test_converted_manuscript_roundtrip(self):
         with TemporaryDirectory() as folder:
             src = Path(folder) / "示例.md"
@@ -153,6 +163,12 @@ class PublishTests(TestCase):
         self.export_error = True
         with self.assertRaisesRegex(RuntimeError, "导出"):
             self.cli("--yes")
+        self.assertFalse(self.mutations)
+
+    def test_failed_style_preflight_creates_no_temporary_tabs(self):
+        with patch.object(Publication, "plan_styles", side_effect=RuntimeError("styles-put")):
+            with self.assertRaisesRegex(RuntimeError, "styles-put"):
+                self.cli("--yes")
         self.assertFalse(self.mutations)
 
     def test_bad_readback_preserves_original(self):

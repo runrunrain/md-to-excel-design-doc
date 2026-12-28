@@ -53,8 +53,46 @@ def sentence_count(text):
     return len(parts)
 
 
+def _lint_config_table(sheet, add):
+    name = sheet.get("name", "")
+    where = f"[{name}]"
+    if sheet.get("purpose"):
+        add("ERROR", where, "正式配置表页仅保留单张 Luban 配置表，不能包含说明段落")
+    blocks = sheet.get("blocks", [])
+    if len(blocks) != 1 or blocks[0].get("type", "table") != "table":
+        add("ERROR", where, "正式配置表页须且仅须包含一张表格")
+        return
+    block = blocks[0]
+    cols = block.get("columns", [])
+    rows = block.get("rows", [])
+    if len(cols) < 2:
+        add("ERROR", where, "正式配置表至少需要首列标记列与一列字段")
+        return
+    col_names = [c["name"] if isinstance(c, dict) else str(c) for c in cols]
+    if col_names[0] != "##var":
+        add("ERROR", where, "正式配置表首行首列须为 ##var")
+    if any(not str(n).strip() for n in col_names[1:]):
+        add("ERROR", where, "正式配置表 ##var 行存在空字段名")
+    if len(set(col_names)) != len(col_names):
+        add("ERROR", where, "正式配置表 ##var 行存在重名字段")
+    if len(rows) < 2 or str(rows[0][0]) != "##type" or str(rows[1][0]) != "##":
+        add("ERROR", where, "正式配置表第 2、3 行首列须依次为 ##type 与 ##")
+        return
+    for ri, row in enumerate(rows):
+        if len(row) != len(cols):
+            add("ERROR", f"{where} 第{ri + 2}行", f"列数 {len(row)} 与表头 {len(cols)} 不一致")
+    if any(not str(v or "").strip() for v in rows[0][1:]):
+        add("ERROR", where, "正式配置表 ##type 行存在空类型")
+    for ri, row in enumerate(rows[2:], start=4):
+        marker = str(row[0] or "").strip()
+        if marker and not marker.startswith("#"):
+            add("WARN", f"{where} 第{ri}行", f"数据行首列仅建议留空或填 # 注释，当前为「{marker}」")
+
+
 def iter_tables(spec):
     for si, sheet in enumerate(spec.get("sheets", [])):
+        if sheet.get("layout") == "config-table":
+            continue
         for bi, block in enumerate(sheet.get("blocks", [])):
             if block.get("type", "table") == "table":
                 yield si, sheet, bi, block
@@ -85,6 +123,9 @@ def lint(spec, sources=None, max_len=60, soft_len=30):
         if name in names:
             add("ERROR", f"[{name}]", "工作表重名")
         names.add(name)
+        if sheet.get("layout") == "config-table":
+            _lint_config_table(sheet, add)
+            continue
         if not sheet.get("blocks") and not sheet.get("purpose"):
             add("WARN", f"[{name}]", "工作表没有内容块")
         for block in sheet.get('blocks', []):
@@ -116,7 +157,7 @@ def lint(spec, sources=None, max_len=60, soft_len=30):
             add("WARN", f"[{sheet.get('name')}]", f"概要含文档编写／组织类条目（{'、'.join(hits[:5])}）——概要只讲设计：配套关系使用简短引用，编写过程留在【审核说明】，不另增目录页")
     # 过程措辞：业务正文不写修订过程，标准修订记录页允许真实变更历史。
     for sheet in sheets:
-        if sheet.get("name") in {"日志", "日志（修订记录）", "修订记录", "文档修订记录"}:
+        if sheet.get("layout") == "config-table" or sheet.get("name") in {"日志", "日志（修订记录）", "修订记录", "文档修订记录"}:
             continue
         hits = []
         for bi, block in enumerate(sheet.get("blocks", [])):

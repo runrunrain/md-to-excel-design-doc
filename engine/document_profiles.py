@@ -28,12 +28,15 @@ def validate_profile(spec):
     if profile not in PROFILES:
         return [f'未知标准框架：{profile}']
     config = PROFILES[profile]
-    names = [s.get('name') for s in spec.get('sheets', [])]
+    sheets = spec.get('sheets', [])
+    names = [s.get('name') for s in sheets]
     errors = []
-    duplicates = sorted({n for n in names if names.count(n)>1})
+    duplicates = sorted({n for n in names if names.count(n) > 1})
     if duplicates:
         errors.append('重复标准子表：' + '、'.join(duplicates))
-    extra = [n for n in names if n not in config['required'] + config['optional']]
+    allowed = set(config['required'] + config['optional'])
+    extra = [s.get('name') for s in sheets
+             if s.get('name') not in allowed and s.get('layout') != 'config-table']
     missing = [n for n in config['required'] if n not in names]
     if extra:
         errors.append('框架外子表：' + '、'.join(extra) + '；先重组到既有职责，无法归位的冗余应删除，不能新增支持页兜底')

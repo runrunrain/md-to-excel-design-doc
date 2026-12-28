@@ -509,6 +509,78 @@ def render(spec, out_path, content_map_path=None):
         return _render(spec, out_path, content_map_path)
 
 
+def _render_config_table(wb, sheet, theme, content_map):
+    from copy import copy
+    from openpyxl.styles import Alignment, Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    blocks = sheet.get('blocks', [])
+    if len(blocks) != 1 or blocks[0].get('type', 'table') != 'table':
+        raise ValueError(f"[{sheet['name']}] 正式配置表页须且仅须包含一张表格")
+    block = blocks[0]
+    header = [c['name'] if isinstance(c, dict) else str(c) for c in block.get('columns', [])]
+    rows = block.get('rows', [])
+    if len(header) < 2 or header[0] != '##var' or len(rows) < 2 or str(rows[0][0]) != '##type' or str(rows[1][0]) != '##':
+        raise ValueError(f"[{sheet['name']}] 正式配置表首列前三行须依次为 ##var、##type、##")
+    all_rows = [header] + rows
+    ncols = len(header)
+    if any(len(row) != ncols for row in all_rows):
+        raise ValueError(f"[{sheet['name']}] 正式配置表各行列数须与表头一致")
+
+    ws = wb.create_sheet(sheet['name'])
+    ws.sheet_view.showGridLines = True
+    ws.sheet_view.zoomScale = 100
+    ws.freeze_panes = 'A4'
+    ws.sheet_format.defaultRowHeight = 20
+
+    font_size = 10
+    base_font = Font(name=theme['font'], size=font_size, bold=False, color=theme['text'])
+    header_fill = PatternFill('solid', fgColor='DEE0E3')
+
+    col_widths = []
+    data_aligns = []
+    for ci in range(ncols):
+        max_px = max((text_pixels(line, font_size)
+                      for row in all_rows
+                      for line in str('' if row[ci] is None else row[ci]).split('\n')), default=0) + 16
+        col_w = max(10, min(48, math.ceil(width_from_pixels(max_px))))
+        col_widths.append(col_w)
+        ws.column_dimensions[get_column_letter(ci + 1)].width = col_w
+        max_data_disp = max((sum(2 if unicodedata.east_asian_width(ch) in ('W', 'F') else 1
+                                 for ch in str('' if row[ci] is None else row[ci]))
+                             for row in all_rows[3:]), default=0)
+        data_aligns.append('left' if max_data_disp > 18 else 'center')
+
+    evidence = content_map.setdefault(sheet['name'], [])
+    for r_idx, row in enumerate(all_rows, start=1):
+        max_h = 20
+        for ci, raw_val in enumerate(row):
+            cell = ws.cell(r_idx, ci + 1)
+            text = '' if raw_val is None else str(raw_val)
+            if text != '':
+                cell.value = text
+                cell.data_type = 's'
+                evidence.append({'cell': cell.coordinate, 'end_col': ci + 1, 'mode': 'config', 'table_cell': True})
+                _, h = text_geometry(text, column_pixels(col_widths[ci]), font_size, enforce_limit=False)
+                if h > max_h:
+                    max_h = h
+            cell.font = copy(base_font)
+            if r_idx <= 3:
+                cell.fill = copy(header_fill)
+                cell.alignment = Alignment(horizontal='center', vertical='center', wrap_text=True)
+            else:
+                cell.alignment = Alignment(horizontal=data_aligns[ci], vertical='center', wrap_text=True)
+        ws.row_dimensions[r_idx].height = max_h
+
+    ws.print_options.gridLines = True
+    ws.print_area = f'A1:{get_column_letter(ncols)}{len(all_rows)}'
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_setup.orientation = 'landscape'
+    ws.page_setup.paperSize = ws.PAPERSIZE_A3
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+
+
 def _render(spec, out_path, content_map_path=None):
     from copy import copy
     from document_profiles import validate_profile
@@ -529,8 +601,11 @@ def _render(spec, out_path, content_map_path=None):
         sheets.insert(0, {'name': spec.get('toc_name', '目录'), 'title': spec.get('title', '设计文档'), '_toc': True})
     content_map = {}
     for sheet in sheets:
-        if sheet.get('layout') not in (None, 'concept-panels'):
+        if sheet.get('layout') not in (None, 'concept-panels', 'config-table'):
             raise ValueError('未知工作表布局')
+        if sheet.get('layout') == 'config-table':
+            _render_config_table(wb, sheet, theme, content_map)
+            continue
         panels = sheet.get('layout') == 'concept-panels'
         ws = wb.create_sheet(sheet['name'])
         ws.sheet_view.showGridLines = spec.get('show_grid_lines', False); ws.sheet_view.zoomScale = 100

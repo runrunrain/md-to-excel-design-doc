@@ -276,6 +276,112 @@ class ManuscriptTest(TestCase):
             self.assertFalse(cells["填入执行状态后结束。"].font.bold)
             workbook.close()
 
+    def test_config_table_sheet_in_standard_profile_renders_luban_grid_and_feishu_pages(self):
+        from converter import inspect_source
+        from feishu_workbook import read_pages
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "配置测试-待转化.md"
+            path.write_text(
+                "# 200-配置测试\n\n"
+                "<!-- structure-profile: designer-200 -->\n\n"
+                "# 工作表：日志\n\n"
+                "# 工作表：①设计概要\n\n概要\n\n"
+                "# 工作表：②数据设计\n\n数据\n\n"
+                "# 工作表：③配置表设计（回填）\n\n说明\n\n"
+                "# 工作表：statement_mapping\n\n"
+                "<!-- sheet-layout: config-table -->\n\n"
+                "| ##var | id | name | enabled | note |\n"
+                "| --- | --- | --- | --- | --- |\n"
+                "| ##type | int | string | bool | string |\n"
+                "| ## | 编号 | 名称 | 启用 | 备注 |\n"
+                "|  | 1 | 持续移动 | true |  |\n"
+                "|  | 2 | 近战主动配对 | false | 仅作说明 |\n\n"
+                "# 工作表：④编辑功能设计\n\n"
+                "# 工作表：⑤GM指令&日志需求\n",
+                encoding="utf-8",
+            )
+            spec, warnings = inspect_source(path)
+            self.assertEqual(warnings, [])
+            self.assertIn("statement_mapping", [s["name"] for s in spec["sheets"]])
+
+            output, convert_warnings = convert(path, root)
+            self.assertEqual(convert_warnings, [])
+
+            wb = load_workbook(output)
+            self.assertEqual(
+                wb.sheetnames,
+                ["日志", "①设计概要", "②数据设计", "③配置表设计（回填）", "statement_mapping", "④编辑功能设计", "⑤GM指令&日志需求"],
+            )
+            ws = wb["statement_mapping"]
+            self.assertEqual(ws["A1"].value, "##var")
+            self.assertEqual(ws["A2"].value, "##type")
+            self.assertEqual(ws["A3"].value, "##")
+            self.assertIsNone(ws["A4"].value)
+            self.assertEqual(ws["B4"].value, "1")
+            self.assertEqual(ws["D4"].value, "true")
+            self.assertEqual(ws["D5"].value, "false")
+            self.assertIsNone(ws["E4"].value)
+            self.assertEqual(list(ws.merged_cells.ranges), [])
+            self.assertTrue(ws.sheet_view.showGridLines)
+            self.assertEqual(ws.freeze_panes, "A4")
+            for r in (1, 2, 3):
+                for c in range(1, 6):
+                    self.assertEqual(ws.cell(r, c).fill.fgColor.rgb[-6:], "DEE0E3")
+            for c in range(1, 6):
+                self.assertIsNone(ws.cell(4, c).fill.patternType)
+
+            pages = read_pages(output.read_bytes())
+            cfg_page = next(p for p in pages if p.title == "statement_mapping")
+            cfg_page.verify(ws)
+            wb.close()
+
+    def test_config_table_validation_rejects_invalid_headers_and_keeps_extra_tab_guard(self):
+        from converter import inspect_source
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            extra_tab = root / "越界页签.md"
+            extra_tab.write_text(
+                "# 200-越界测试\n\n"
+                "<!-- structure-profile: designer-200 -->\n\n"
+                "# 工作表：日志\n\n# 工作表：①设计概要\n\n# 工作表：②数据设计\n\n"
+                "# 工作表：③配置表设计（回填）\n\n# 工作表：自定义页\n\n正文\n\n"
+                "# 工作表：④编辑功能设计\n\n# 工作表：⑤GM指令&日志需求\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "框架外子表"):
+                inspect_source(extra_tab)
+
+            bad_header = root / "坏表头.md"
+            bad_header.write_text(
+                "# 200-坏表头\n\n"
+                "<!-- structure-profile: designer-200 -->\n\n"
+                "# 工作表：日志\n\n# 工作表：①设计概要\n\n# 工作表：②数据设计\n\n"
+                "# 工作表：③配置表设计（回填）\n\n"
+                "# 工作表：bad_cfg\n\n<!-- sheet-layout: config-table -->\n\n"
+                "| ##var | id |\n| --- | --- |\n| ## | 编号 |\n|  | 1 |\n\n"
+                "# 工作表：④编辑功能设计\n\n# 工作表：⑤GM指令&日志需求\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "##type"):
+                inspect_source(bad_header)
+
+            with_prose = root / "含说明段.md"
+            with_prose.write_text(
+                "# 200-含说明段\n\n"
+                "<!-- structure-profile: designer-200 -->\n\n"
+                "# 工作表：日志\n\n# 工作表：①设计概要\n\n# 工作表：②数据设计\n\n"
+                "# 工作表：③配置表设计（回填）\n\n"
+                "# 工作表：bad_cfg\n\n<!-- sheet-layout: config-table -->\n\n说明文字\n\n"
+                "| ##var | id |\n| --- | --- |\n| ##type | int |\n| ## | 编号 |\n|  | 1 |\n\n"
+                "# 工作表：④编辑功能设计\n\n# 工作表：⑤GM指令&日志需求\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "不能包含说明段落"):
+                inspect_source(with_prose)
+
 
 if __name__ == "__main__":
     main()
