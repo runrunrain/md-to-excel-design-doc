@@ -1,2 +1,1 @@
-新增 Luban 正式配置表支持。使用 <!-- sheet-layout: config-table --> 声明独立页签，校验 ##var、##type 与 ## 三行表头，按网格导出并冻结前三行。
-修复大型工作簿飞书同步时样式和合并区域超出 lark-cli 单次操作上限的问题。分批预检通过后再创建临时页，避免预检失败留下空页。
+补充 README 和内置 mdxlsx-desktop Skill 中的 Luban 正式配置表声明、排版及飞书发布说明。转换逻辑保持不变。已安装 Skill 的用户可在升级后运行 mdxlsx skill install 刷新说明。
