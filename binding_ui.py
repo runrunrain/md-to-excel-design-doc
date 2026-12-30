@@ -164,6 +164,8 @@ def confirm_batch(root, jobs, skipped):
     text.pack(fill="both", expand=True)
     for job in jobs:
         text.insert("end", f"{job.output.name}  →  {job.binding.title}\n{job.binding.url}\n\n")
+        if job.warnings:
+            text.insert("end", f"转换提示 · {job.warnings}\n\n")
     for name in skipped:
         text.insert("end", f"跳过  {name}\n")
     text.configure(state="disabled")

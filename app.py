@@ -1,6 +1,6 @@
 """Portable design manuscript converter. Desktop, console and legacy batch share one engine."""
 import argparse
-from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
 import os
 import queue
@@ -9,8 +9,8 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from converter import convert
-from bindings import BindingStore, SyncJob, digest, key as binding_key, sync_batch
+from worklist import Item, conflicts, fingerprint, load_queue, save_queue, update
+from bindings import BindingStore, SyncJob, key as binding_key, sync_batch
 from release_manager import VERSION
 from settings import SettingsStore
 
@@ -56,15 +56,6 @@ def emblem(parent,large=False):
     return c
 
 
-@dataclass
-class Item:
-    state:str="待转换"
-    detail:str=""
-    output:Path|None=None
-    checksum:str=""
-    manuscript:str=""
-
-
 class Window:
     def __init__(self,root):
         self.root=root; root.title("设计文档转换器")
@@ -101,7 +92,7 @@ class Window:
         work=tk.Frame(root,bg=PAPER,padx=24,pady=16);work.pack(fill="both",expand=True)
         work.columnconfigure(0,weight=1);work.rowconfigure(1,weight=1)
         title=tk.Frame(work,bg=PAPER);title.grid(row=0,column=0,columnspan=2,sticky="ew",pady=(0,13))
-        label(title,"Markdown  →  Excel",21,bold=True).pack(side="left")
+        label(title,"Markdown  →  Excel",16,bold=True).pack(side="left")
         self.sync = button(title, "同步选中", self.sync_selected, True)
         self.sync.pack(side="right")
         self.bind_button = button(title, "飞书绑定…", self.manage_bindings)
@@ -149,7 +140,9 @@ class Window:
         self.detail.grid(row=6,column=0,sticky="nsew")
         self.openfile=button(side,"打开工作簿",self.open_result);self.openfile.grid(row=7,column=0,sticky="w",pady=(7,0))
         bottom=tk.Frame(work,bg=PAPER);bottom.grid(row=2,column=0,columnspan=2,sticky="ew",pady=(13,0))
-        self.start=button(bottom,"开始转换",self.run,True);self.start.pack(side="right")
+        self.quick = button(bottom, "更新并同步", lambda: self.run(quick=True), True)
+        self.quick.pack(side="right", padx=(6, 0))
+        self.start=button(bottom,"开始转换",self.run);self.start.pack(side="right")
         self.open=button(bottom,"打开输出目录",self.open_folder);self.open.pack(side="right",padx=8)
         self.retry=button(bottom,"重试失败项",lambda:self.run(True))
         tk.Label(bottom,textvariable=self.status,bg=PAPER,fg=MUTED,font=(FONT,10)).pack(side="left")
@@ -158,6 +151,21 @@ class Window:
         root.bind("<Delete>",lambda _:self.remove_selected() if root.focus_get()==self.table else None)
         root.protocol("WM_DELETE_WINDOW",self.close);self.controls();self.selection()
         self.refresh_bindings()
+        self.pending_sync = False
+        self.queue_file = self.settings_store.path.with_name("queue.json")
+        try:
+            folder, entries = load_queue(self.queue_file)
+            if entries and not self.folder.get():
+                self.folder.set(folder)
+            self.enqueue(entries, restore=entries)
+        except Exception as exc:
+            messagebox.showerror("恢复队列失败", str(exc), parent=root)
+
+    def persist(self):
+        try:
+            save_queue(self.queue_file, self.entries, self.folder.get())
+        except OSError as exc:
+            messagebox.showerror("保存队列失败", str(exc), parent=self.root)
 
     def selection(self):
         selected=self.table.selection()
@@ -178,6 +186,7 @@ class Window:
         for widget in (self.add,self.browse,self.settings_button,self.version_button,self.publish,self.bind_button):
             widget.configure(state="disabled" if self.busy else "normal")
         self.start.configure(state="normal" if self.entries and self.folder.get() and not self.busy else "disabled")
+        self.quick.configure(state=self.start["state"])
         self.open.configure(state="normal" if self.folder.get() and Path(self.folder.get()).is_dir() else "disabled")
         self.count.configure(text=f"文档队列  /  {len(self.entries)}")
         if self.entries:self.empty.place_forget()
@@ -202,23 +211,44 @@ class Window:
         from binding_ui import manage_bindings
         manage_bindings(self)
 
-    def sync_selected(self):
+    def sync_selected(self, quick=False):
         from binding_ui import confirm_batch
         if self.busy:
             return
         self.refresh_bindings()
         jobs, skipped = [], []
-        for path in self.table.selection():
+        candidates = []
+        for path in (self.entries if quick else self.table.selection()):
             binding = self.bindings.get(binding_key(path))
             item = self.entries[path]
+            if item.state == "失败":
+                skipped.append(f"{Path(path).name} · {item.detail}")
+                continue
+            if quick and binding and item.review_target == binding.token:
+                item.state = "待核对"
+                item.detail = "上次同步未确认成功。请先核对云端状态，再使用“同步选中”。"
+                self.table.set(path, "state", item.state)
+                skipped.append(f"{Path(path).name} · {item.detail}")
+                continue
+            if quick and binding and item.published == binding.token:
+                skipped.append(Path(path).name + " · 本地未变化，已同步")
+                continue
             if not binding or not item.output:
                 skipped.append(Path(path).name + (" · 未绑定" if not binding else " · 请先转换"))
                 continue
-            jobs.append(SyncJob(binding, item.output, item.checksum, item.manuscript))
+            candidates.append(path)
+            jobs.append(SyncJob(binding, item.output, item.checksum, item.manuscript, fingerprint, item.warnings))
+        if quick:
+            self.table.selection_set(candidates)
         if not jobs:
+            if quick:
+                failed = sum(i.state == "失败" for i in self.entries.values())
+                self.status.set(f"无待同步项 · 跳过 {len(skipped)} 份 / 失败 {failed} 份")
+                return
             messagebox.showinfo("没有可同步的文档", "请先完成转换与飞书绑定，再选择要同步的文档。", parent=self.root)
             return
         if not confirm_batch(self.root, jobs, skipped):
+            self.status.set("已取消同步，保留本地结果")
             return
         self.busy = True
         self.controls()
@@ -227,7 +257,10 @@ class Window:
         paths = {binding_key(p): p for p in self.entries}
         originals = {p: self.entries[p] for p in paths.values()}
         for job in jobs:
-            self.table.set(paths[binding_key(job.binding.path)], "state", "等待同步")
+            path = paths[binding_key(job.binding.path)]
+            self.table.set(path, "state", "等待同步")
+            self.entries[path] = replace(originals[path], review_target=job.binding.token)
+        self.persist()
 
         def worker():
             good = 0
@@ -237,7 +270,9 @@ class Window:
                 original = originals[path]
                 good += int(state == "已同步")
                 detail = f"{original.output}\n{msg}"
-                self.events.put((path, Item(state, detail, original.output, original.checksum, original.manuscript)))
+                self.events.put((path, replace(original, state=state, detail=detail,
+                                               published=job.binding.token if state == "已同步" else "",
+                                               review_target="" if state == "已同步" else job.binding.token)))
             sync_batch(self.store, jobs, notify)
             self.events.put((None, (good, len(jobs), len(skipped))))
 
@@ -267,6 +302,7 @@ class Window:
             first_document = next(iter(self.entries), None)
             fallback = str(Path(first_document).parent / "xlsx版本") if first_document else ""
             self.folder.set(self.preferences.output_dir or fallback)
+            self.persist()
         self.controls()
         return True
 
@@ -280,20 +316,22 @@ class Window:
             self.enqueue(paths)
             self.save_preferences(last_document_dir=str(Path(paths[0]).parent))
 
-    def enqueue(self,paths):
+    def enqueue(self,paths,restore=None):
         for name in paths:
             p=Path(name).resolve();key=str(p)
             if key in self.entries:continue
-            self.entries[key]=Item()
+            self.entries[key]=restore[name] if restore else Item()
             binding = self.bindings.get(binding_key(p))
-            self.table.insert("","end",iid=key,values=(p.name,"待转换",binding.title if binding else "未绑定"))
+            self.table.insert("","end",iid=key,values=(p.name,self.entries[key].state,binding.title if binding else "未绑定"))
             if not self.folder.get():self.folder.set(str(p.parent/"xlsx版本"))
+        if paths and restore is None:self.persist()
         self.controls()
 
     def remove_selected(self):
         if self.busy:return
         for key in self.table.selection():
             self.entries.pop(key,None);self.table.delete(key)
+        self.persist()
         self.controls()
 
     def destination(self):
@@ -319,23 +357,29 @@ class Window:
         if self.busy:self.status.set("写入完成后可关闭窗口")
         else:self.root.destroy()
 
-    def run(self,failed_only=False):
+    def run(self,failed_only=False,quick=False):
         paths=[k for k,v in self.entries.items() if not failed_only or v.state=="失败"]
         if self.busy or not paths or not self.folder.get():return
-        self.busy=True;folder=self.folder.get()
+        folder=self.folder.get()
+        originals = self.entries.copy()
+        duplicates = conflicts(originals, folder)
+        self.busy=True
+        self.pending_sync = quick
         self.progress.configure(maximum=len(paths),value=0)
         for key in paths:
-            self.entries[key]=Item();self.table.set(key,"state","等待中")
+            self.table.set(key,"state","等待中")
         self.controls();self.status.set("正在转换…")
         def worker():
             good=0
             for key in paths:
                 self.events.put((key,Item("转换中")))
                 try:
-                    source_hash = digest(key)
-                    output,warnings=convert(key,folder)
-                    item=Item("已完成", "\n".join([str(output),*warnings]),output,digest(output),source_hash);good+=1
-                except Exception as exc:item=Item("失败",str(exc))
+                    if key in duplicates:
+                        raise ValueError("队列中存在同名输出，请移除冲突文档后重试")
+                    item = update(key, folder, originals[key], quick)
+                    good += 1
+                except Exception as exc:
+                    item = replace(originals[key], state="失败", detail=str(exc))
                 self.events.put((key,item))
             self.events.put((None,(good,len(paths))))
         threading.Thread(target=worker,daemon=True).start()
@@ -349,7 +393,12 @@ class Window:
                 self.status.set(f"已完成 {good} 份"+(f"   /   失败 {total-good} 份" if total!=good else ""))
                 if skipped:
                     self.status.set(f"已同步 {good} 份 / 失败 {total-good} 份 / 跳过 {skipped[0]} 份")
-                self.controls();return
+                self.persist()
+                self.controls()
+                if self.pending_sync:
+                    self.pending_sync = False
+                    self.sync_selected(quick=True)
+                return
             self.entries[key]=item
             self.table.set(key,"state",item.state)
             self.table.item(key,tags=("失败" if item.state=="同步失败" else item.state,))

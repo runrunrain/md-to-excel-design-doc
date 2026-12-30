@@ -3,6 +3,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from typing import Callable
 import os
 import sqlite3
 
@@ -73,12 +74,14 @@ class SyncJob:
     output: Path
     checksum: str
     manuscript: str
+    check_source: Callable[[str], str] = digest
+    warnings: str = ""
 
     def validate(self, store):
         if store.all().get(key(self.binding.path)) != self.binding:
             raise ValueError("绑定已变化，请重新选择")
-        if digest(self.binding.path) != self.manuscript or digest(self.output) != self.checksum:
-            raise ValueError("原稿或输出文件已变化，请重新转换后同步")
+        if self.check_source(self.binding.path) != self.manuscript or digest(self.output) != self.checksum:
+            raise ValueError("原稿、图片或输出文件已变化，请重新转换后同步")
 
     def run(self, store, progress):
         self.validate(store)
