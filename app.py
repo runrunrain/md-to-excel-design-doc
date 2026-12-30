@@ -1,4 +1,8 @@
 """Portable design manuscript converter. Desktop, console and legacy batch share one engine."""
+if __name__ == "__main__":
+    import multiprocessing
+    multiprocessing.freeze_support()
+
 import argparse
 from dataclasses import replace
 from pathlib import Path
@@ -9,7 +13,7 @@ import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from worklist import Item, conflicts, fingerprint, load_queue, save_queue, update
+from worklist import batch, fingerprint, load_queue, save_queue, Item
 from bindings import BindingStore, SyncJob, key as binding_key, sync_batch
 from release_manager import VERSION
 from settings import SettingsStore
@@ -142,15 +146,18 @@ class Window:
         bottom=tk.Frame(work,bg=PAPER);bottom.grid(row=2,column=0,columnspan=2,sticky="ew",pady=(13,0))
         self.quick = button(bottom, "更新并同步", lambda: self.run(quick=True), True)
         self.quick.pack(side="right", padx=(6, 0))
-        self.start=button(bottom,"开始转换",self.run);self.start.pack(side="right")
+        self.start=button(bottom,"转换全部",self.run);self.start.pack(side="right")
+        self.only = button(bottom, "转换选中", lambda: self.run(selected=True))
+        self.only.pack(side="right", padx=6)
         self.open=button(bottom,"打开输出目录",self.open_folder);self.open.pack(side="right",padx=8)
         self.retry=button(bottom,"重试失败项",lambda:self.run(True))
-        tk.Label(bottom,textvariable=self.status,bg=PAPER,fg=MUTED,font=(FONT,10)).pack(side="left")
+        tk.Label(work,textvariable=self.status,bg=PAPER,fg=MUTED,font=(FONT,10)).grid(row=4,column=0,columnspan=2,sticky="w")
         self.progress=ttk.Progressbar(work,mode="determinate");self.progress.grid(row=3,column=0,columnspan=2,sticky="ew",pady=(9,0))
         root.bind("<Control-o>",lambda _:self.choose());root.bind("<Control-Return>",lambda _:self.run())
         root.bind("<Delete>",lambda _:self.remove_selected() if root.focus_get()==self.table else None)
         root.protocol("WM_DELETE_WINDOW",self.close);self.controls();self.selection()
         self.refresh_bindings()
+        self.active_paths = []
         self.pending_sync = False
         self.queue_file = self.settings_store.path.with_name("queue.json")
         try:
@@ -169,6 +176,8 @@ class Window:
 
     def selection(self):
         selected=self.table.selection()
+        self.only.configure(state="normal" if selected and not self.busy and self.folder.get() else "disabled",
+                            text=f"转换选中 ({len(selected)})" if selected else "转换选中")
         key=selected[0] if selected else None
         item=self.entries.get(key)
         text=(item.detail or key) if item else "选择文档后可查看路径、转换结果和错误详情。"
@@ -357,29 +366,23 @@ class Window:
         if self.busy:self.status.set("写入完成后可关闭窗口")
         else:self.root.destroy()
 
-    def run(self,failed_only=False,quick=False):
-        paths=[k for k,v in self.entries.items() if not failed_only or v.state=="失败"]
+    def run(self,failed_only=False,quick=False,selected=False):
+        paths = list(self.table.selection()) if selected else [
+            k for k,v in self.entries.items() if not failed_only or v.state=="失败"]
         if self.busy or not paths or not self.folder.get():return
         folder=self.folder.get()
         originals = self.entries.copy()
-        duplicates = conflicts(originals, folder)
         self.busy=True
+        self.active_paths = paths
         self.pending_sync = quick
         self.progress.configure(maximum=len(paths),value=0)
         for key in paths:
             self.table.set(key,"state","等待中")
         self.controls();self.status.set("正在转换…")
         def worker():
-            good=0
-            for key in paths:
-                self.events.put((key,Item("转换中")))
-                try:
-                    if key in duplicates:
-                        raise ValueError("队列中存在同名输出，请移除冲突文档后重试")
-                    item = update(key, folder, originals[key], quick)
-                    good += 1
-                except Exception as exc:
-                    item = replace(originals[key], state="失败", detail=str(exc))
+            good = 0
+            for key, item in batch(paths, folder, originals, quick):
+                good += item.state != "失败"
                 self.events.put((key,item))
             self.events.put((None,(good,len(paths))))
         threading.Thread(target=worker,daemon=True).start()
@@ -390,9 +393,11 @@ class Window:
             key,item=self.events.get()
             if key is None:
                 good,total,*skipped=item;self.busy=False
-                self.status.set(f"已完成 {good} 份"+(f"   /   失败 {total-good} 份" if total!=good else ""))
                 if skipped:
                     self.status.set(f"已同步 {good} 份 / 失败 {total-good} 份 / 跳过 {skipped[0]} 份")
+                else:
+                    reused = sum(self.entries[p].state == "未变化" for p in self.active_paths)
+                    self.status.set(f"新生成 {good-reused} 份 / 复用 {reused} 份 / 失败 {total-good} 份")
                 self.persist()
                 self.controls()
                 if self.pending_sync:

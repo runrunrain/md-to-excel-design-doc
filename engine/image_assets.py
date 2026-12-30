@@ -6,8 +6,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 
-def inspect_image(block, source_dir=None, max_width=1100):
-    from PIL import Image
+def image_path(block, source_dir=None):
     raw = str(block.get('path', ''))
     if not raw or re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', raw):
         raise ValueError('图片必须使用本地 PNG/JPEG 路径；远程链接不会自动下载')
@@ -21,6 +20,12 @@ def inspect_image(block, source_dir=None, max_width=1100):
         raise ValueError(f'图片不存在：{path}')
     if path.suffix.lower() not in ('.png', '.jpg', '.jpeg'):
         raise ValueError('Excel嵌图需PNG/JPEG；SVG应保留图源并先导出对应PNG')
+    return path
+
+
+def inspect_image(block, source_dir=None, max_width=1100):
+    from PIL import Image
+    path = image_path(block, source_dir)
     try:
         with Image.open(path) as im:
             w, h = im.size

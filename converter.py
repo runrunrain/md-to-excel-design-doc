@@ -50,7 +50,7 @@ def output_path(source, directory):
     return Path(directory).resolve() / ((stem.removesuffix("-待转化") or stem) + ".xlsx")
 
 
-def convert(source, directory):
+def convert(source, directory, *, before_replace=None):
     source, directory = Path(source).resolve(), Path(directory).resolve()
     spec, warnings = inspect_source(source)
     blocks = inventory(spec)
@@ -65,5 +65,7 @@ def convert(source, directory):
     with tempfile.TemporaryDirectory(prefix=".mdxlsx-", dir=directory) as tmp:
         draft = Path(tmp) / "draft.xlsx"
         render(spec, str(draft))
+        if before_replace:
+            before_replace()
         draft.replace(final)
     return final, warnings

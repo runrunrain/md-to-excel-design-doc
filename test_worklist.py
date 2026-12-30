@@ -1,3 +1,4 @@
+import gc
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,6 +16,7 @@ from worklist import Item, conflicts, update
 
 class QueueTests(TestCase):
     def setUp(self):
+        self.addCleanup(gc.collect)
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name).resolve()
@@ -122,3 +124,78 @@ class QueueTests(TestCase):
         win.table.selection_set(key)
         win.remove_selected()
         self.assertNotIn(key, self.window().entries)
+
+    @patch("bindings.Publication")
+    @patch("binding_ui.confirm_batch")
+    def test_selected_only(self, confirm, publication):
+        self.enterContext(patch.dict(os.environ, LOCALAPPDATA=str(self.folder)))
+        win = self.window()
+        other = self.folder / "other.md"
+        other.write_text("# Other\n\n## Rules\n\nBody", encoding="utf8")
+        for path in (self.path, other):
+            win.store.save(Binding(str(path), "https://example.org", path.stem, "Test"))
+        win.enqueue([self.path, other])
+        win.table.selection_set(str(self.path))
+        win.root.update()
+        self.assertEqual(win.only["state"], "normal")
+
+        def invoke(button):
+            button.invoke()
+            end = time.monotonic() + 10
+            while win.busy and time.monotonic() < end:
+                win.root.update()
+                time.sleep(.01)
+            self.assertFalse(win.busy)
+
+        invoke(win.only)
+        self.assertIsNone(win.entries[str(other)].output)
+        self.assertFalse((Path(win.folder.get()) / "other.xlsx").exists())
+        invoke(win.start)
+        self.assertEqual(win.entries[str(self.path)].state, "未变化")
+        self.assertTrue(win.entries[str(other)].output.exists())
+        confirm.return_value = True
+        task = publication.return_value
+        task.token = self.path.stem
+        task.digest = win.entries[str(self.path)].checksum
+        task.publish.return_value = dict(title="Test", final_revision=2, backup="backup")
+        invoke(win.sync)
+        task.publish.assert_called_once()
+        self.assertEqual([j.binding.path for j in confirm.call_args.args[1]], [str(self.path)])
+        self.assertEqual(win.entries[str(self.path)].state, "已同步")
+        self.assertFalse(win.entries[str(other)].published)
+
+    def test_change_during_render_preserves_previous_file(self):
+        import converter
+        original = update(self.path, self.out, Item(), False)
+        render = converter.render
+
+        def mutate(*args):
+            render(*args)
+            Image.new("RGB", (48, 32), "green").save(self.image)
+
+        Image.new("RGB", (48, 32), "blue").save(self.image)
+        with patch("converter.render", side_effect=mutate):
+            with self.assertRaisesRegex(ValueError, "转换期间"):
+                update(self.path, self.out, original, True)
+        self.assertEqual(digest(original.output), original.checksum)
+
+    def test_persisted_cache_and_parallel_failures(self):
+        from worklist import batch, save_queue, load_queue
+        # Include a large ignored review section to exercise the process pool.
+        with self.path.open("a", encoding="utf8") as file:
+            file.write("\n# 【审核说明】\n" + "x" * 9000)
+        broken = self.folder / "bad.md"
+        broken.write_text("# Bad\n\n## Rules\n\n![missing](no.png)", encoding="utf8")
+        paths = [str(self.path), str(broken)]
+        items = dict(batch(paths, self.out, dict.fromkeys(paths, Item()), False))
+        self.assertEqual(items[paths[0]].state, "已完成")
+        self.assertEqual(items[paths[1]].state, "失败")
+        file = self.folder / "queue.json"
+        save_queue(file, items, str(self.out))
+        _, restored = load_queue(file)
+        with patch("worklist.inspect_source", side_effect=AssertionError):
+            result = dict(batch(paths[:1], self.out, restored, False))
+        self.assertEqual(result[paths[0]].state, "未变化")
+        with patch("worklist.VERSION", "next"):
+            result = dict(batch(paths[:1], self.out, restored, False))
+        self.assertEqual(result[paths[0]].state, "已完成")

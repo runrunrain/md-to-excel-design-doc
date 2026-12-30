@@ -8,7 +8,8 @@ import os
 import tempfile
 import sys
 
-from converter import convert, inspect_source
+from converter import convert, inspect_source, output_path
+from local_batch import dispatch
 from release_manager import ROOT, VERSION, check, change, previous, file_version
 
 SKILL = "mdxlsx-desktop"
@@ -87,18 +88,33 @@ def execute(args,target):
             old=previous(target)
             return {"current":file_version(target),"backup":file_version(old) if old.exists() else None},0
         return change(target,getattr(args,"source",None),getattr(args,"expected_sha256",None)),0
+    if args.command == "convert":
+        from collections import Counter
+        results = [{"input": str(path.resolve())} for path in args.files]
+        targets = [output_path(path.resolve(), args.output) for path in args.files]
+        counts = Counter(targets)
+        jobs = {}
+        for index, path in enumerate(args.files):
+            if counts[targets[index]] > 1:
+                results[index].update(ok=False, error="输出文件重名，请分开转换到不同目录")
+            else:
+                jobs[index] = (path, args.output)
+        for index, result, error in dispatch(convert, jobs):
+            if error is not None:
+                results[index].update(ok=False, error=str(error))
+            else:
+                output, warnings = result
+                results[index].update(ok=True, output=str(output), warnings=warnings)
+        ok = all(item["ok"] for item in results)
+        return {"ok": ok, "results": results}, 0 if ok else 1
     results=[]
     for path in args.files:
         item={"input":str(path.resolve())}
         try:
-            if args.command=="check":
-                spec,warnings=inspect_source(path)
-                blocks=[b for sheet in spec["sheets"] for b in sheet["blocks"]]
-                item.update(sheets=len(spec["sheets"]),tables=sum(b.get("type")=="table" for b in blocks),
-                            images=sum(b.get("type")=="image" for b in blocks))
-            else:
-                output,warnings=convert(path,args.output)
-                item["output"]=str(output)
+            spec,warnings=inspect_source(path)
+            blocks=[b for sheet in spec["sheets"] for b in sheet["blocks"]]
+            item.update(sheets=len(spec["sheets"]),tables=sum(b.get("type")=="table" for b in blocks),
+                        images=sum(b.get("type")=="image" for b in blocks))
             item.update(ok=True,warnings=warnings)
         except Exception as exc:item.update(ok=False,error=str(exc))
         results.append(item)
